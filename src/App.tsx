@@ -1,0 +1,341 @@
+import { ThumbnailSidebar } from "./components/ThumbnailSidebar";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { readFile } from "@tauri-apps/plugin-fs";
+import * as pdfjsLib from "pdfjs-dist";
+import {
+  PanelLeft,
+  Pencil,
+  Search,
+  Sparkles,
+  Menu,
+  FolderOpen,
+  Minus,
+  Plus,
+} from "lucide-react";
+import { PdfViewer } from "./components/PdfViewer";
+import "./App.css";
+
+export default function App() {
+  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [fileName, setFileName] = useState<string>("PDF Studio");
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [numPages, setNumPages] = useState<number>(0);
+  const [pageInput, setPageInput] = useState<string>("1");
+  const [scale, setScale] = useState<number>(1.0);
+
+  const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const viewerScrollRef = useRef<HTMLDivElement | null>(null);
+  const scaleRef = useRef(scale);
+  const zoomAnchorRef = useRef<{
+    pageNumber: number;
+    xRatio: number;
+    yRatio: number;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+
+  // Toggles reserved for Phase 2 & Phase 3
+  const [showSidebar, setShowSidebar] = useState(false);
+  const [editMode, setEditMode] = useState(false);
+  const [showRag, setShowRag] = useState(false);
+
+  const scrollToPage = useCallback((page: number) => {
+    const el = pageRefs.current.get(page);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    setCurrentPage(page);
+    setPageInput(String(page));
+  }, []);
+
+  const handlePageVisible = useCallback((page: number) => {
+    setCurrentPage(page);
+    setPageInput(String(page));
+  }, []);
+
+  const handleOpenPdf = useCallback(async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+    });
+    if (!selected || typeof selected !== "string") return;
+
+    const bytes = await readFile(selected);
+    const loadingTask = pdfjsLib.getDocument({ data: bytes });
+    const doc = await loadingTask.promise;
+
+    const name = selected.split(/[\\/]/).pop() || "Document.pdf";
+    pageRefs.current.clear();
+    setPdfDoc(doc);
+    setFileName(name);
+    setNumPages(doc.numPages);
+    setCurrentPage(1);
+    setPageInput("1");
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        handleOpenPdf();
+      } else if (e.key === "Escape" && editMode) {
+        setEditMode(false);
+      } else if (pdfDoc && e.key === "ArrowRight") {
+        scrollToPage(Math.min(numPages, currentPage + 1));
+      } else if (pdfDoc && e.key === "ArrowLeft") {
+        scrollToPage(Math.max(1, currentPage - 1));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleOpenPdf, editMode, pdfDoc, numPages, currentPage, scrollToPage]);
+
+  useLayoutEffect(() => {
+    scaleRef.current = scale;
+
+    const anchor = zoomAnchorRef.current;
+    zoomAnchorRef.current = null;
+    if (!anchor) return;
+
+    const container = viewerScrollRef.current;
+    const page = pageRefs.current.get(anchor.pageNumber);
+    if (!container || !page) return;
+
+    const rect = page.getBoundingClientRect();
+    container.scrollLeft += rect.left + rect.width * anchor.xRatio - anchor.clientX;
+    container.scrollTop += rect.top + rect.height * anchor.yRatio - anchor.clientY;
+  }, [scale]);
+
+  // Ctrl + Mouse Wheel (and trackpad pinch) zooms around the pointer.
+  useEffect(() => {
+    let ctrlHeld = false;
+    let metaHeld = false;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Control") ctrlHeld = true;
+      if (e.key === "Meta") metaHeld = true;
+
+      if (!e.ctrlKey && !e.metaKey) return;
+
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        zoomAnchorRef.current = null;
+        setScale((prev) => Math.min(3.0, +(prev + 0.1).toFixed(2)));
+      } else if (e.key === "-") {
+        e.preventDefault();
+        zoomAnchorRef.current = null;
+        setScale((prev) => Math.max(0.5, +(prev - 0.1).toFixed(2)));
+      } else if (e.key === "0") {
+        e.preventDefault();
+        zoomAnchorRef.current = null;
+        setScale(1.0);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Control") ctrlHeld = false;
+      if (e.key === "Meta") metaHeld = false;
+    };
+
+    const onBlur = () => {
+      ctrlHeld = false;
+      metaHeld = false;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey && !ctrlHeld && !metaHeld) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+
+      const target = e.target;
+      const pageElement =
+        target instanceof Element
+          ? target.closest<HTMLDivElement>(".pdf-page-wrapper")
+          : null;
+      const pageNumber = Number(pageElement?.dataset.page);
+      if (pageElement && Number.isInteger(pageNumber)) {
+        const rect = pageElement.getBoundingClientRect();
+        zoomAnchorRef.current = {
+          pageNumber,
+          xRatio: rect.width ? (e.clientX - rect.left) / rect.width : 0.5,
+          yRatio: rect.height ? (e.clientY - rect.top) / rect.height : 0.5,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        };
+      } else {
+        zoomAnchorRef.current = null;
+      }
+
+      const direction = e.deltaY < 0 ? 1 : -1;
+      setScale((prev) =>
+        Math.min(3.0, Math.max(0.5, +(prev + direction * 0.1).toFixed(2)))
+      );
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("wheel", onWheel, { capture: true });
+    };
+  }, []);
+
+  const commitPageInput = () => {
+    const parsed = parseInt(pageInput, 10);
+    if (!isNaN(parsed) && parsed >= 1 && parsed <= numPages) {
+      scrollToPage(parsed);
+    } else {
+      setPageInput(String(currentPage));
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="header-bar">
+        {/* Left controls */}
+        <div className="header-group">
+          <button
+            className={`icon-btn ${showSidebar ? "active" : ""}`}
+            title="Toggle sidebar"
+            onClick={() => setShowSidebar((v) => !v)}
+          >
+            <PanelLeft size={16} />
+          </button>
+
+          <div className="page-indicator">
+            <input
+              className="page-input"
+              value={pdfDoc ? pageInput : "-"}
+              disabled={!pdfDoc}
+              onChange={(e) => setPageInput(e.target.value)}
+              onBlur={commitPageInput}
+              onKeyDown={(e) => e.key === "Enter" && commitPageInput()}
+            />
+            <span>of {pdfDoc ? numPages : "-"}</span>
+          </div>
+
+          <button
+            className={`icon-btn ${editMode ? "active" : ""}`}
+            title="Edit PDF (Esc to hide)"
+            onClick={() => setEditMode((v) => !v)}
+          >
+            <Pencil size={15} />
+          </button>
+        </div>
+
+        {/* Center filename */}
+        <div className="header-title">{fileName}</div>
+
+        {/* Right controls */}
+        <div className="header-group">
+          <button
+            className="icon-btn"
+            title="Zoom out (Ctrl/Cmd + -)"
+            aria-label="Zoom out"
+            disabled={scale <= 0.5}
+            onClick={() => {
+              zoomAnchorRef.current = null;
+              setScale((prev) => Math.max(0.5, +(prev - 0.1).toFixed(2)));
+            }}
+          >
+            <Minus size={15} />
+          </button>
+
+          <select
+            className="zoom-select"
+            value={scale}
+            onChange={(e) => {
+              const nextScale = parseFloat(e.target.value);
+              scaleRef.current = nextScale;
+              zoomAnchorRef.current = null;
+              setScale(nextScale);
+            }}
+          >
+            {![0.7, 0.85, 1.0, 1.25, 1.5, 2.0].includes(scale) && (
+              <option value={scale}>{Math.round(scale * 100)}%</option>
+            )}
+            <option value={0.7}>70%</option>
+            <option value={0.85}>85%</option>
+            <option value={1.0}>100%</option>
+            <option value={1.25}>125%</option>
+            <option value={1.5}>150%</option>
+            <option value={2.0}>200%</option>
+          </select>
+
+          <button
+            className="icon-btn"
+            title="Zoom in (Ctrl/Cmd + +)"
+            aria-label="Zoom in"
+            disabled={scale >= 3.0}
+            onClick={() => {
+              zoomAnchorRef.current = null;
+              setScale((prev) => Math.min(3.0, +(prev + 0.1).toFixed(2)));
+            }}
+          >
+            <Plus size={15} />
+          </button>
+
+          <button
+            className="icon-btn"
+            title="Open PDF (Ctrl+O)"
+            onClick={handleOpenPdf}
+          >
+            <FolderOpen size={15} />
+          </button>
+
+          <button className="icon-btn" title="Search in document">
+            <Search size={15} />
+          </button>
+
+          <button
+            className={`icon-btn ${showRag ? "active" : ""}`}
+            title="Ask PDF (AI / RAG)"
+            onClick={() => setShowRag((v) => !v)}
+          >
+            <Sparkles size={15} />
+          </button>
+
+          <button className="icon-btn" title="Menu">
+            <Menu size={16} />
+          </button>
+        </div>
+      </header>
+
+      <main className="workspace">
+        {pdfDoc ? (
+          <>
+            {showSidebar && (
+              <ThumbnailSidebar
+                pdfDoc={pdfDoc}
+                currentPage={currentPage}
+                onSelectPage={scrollToPage}
+              />
+            )}
+            <div className="viewer-scroll" ref={viewerScrollRef}>
+              <PdfViewer
+                pdfDoc={pdfDoc}
+                scale={scale}
+                onPageChange={handlePageVisible}
+                pageRefs={pageRefs}
+              />
+            </div>
+          </>
+        ) : (
+          <div className="empty-state">
+            <p style={{ fontSize: "14px" }}>No document open</p>
+            <button className="open-btn" onClick={handleOpenPdf}>
+              <FolderOpen size={16} />
+              Open PDF (Ctrl+O)
+            </button>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

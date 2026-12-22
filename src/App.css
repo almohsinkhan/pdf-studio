@@ -1,0 +1,255 @@
+.logo.vite:hover {
+  filter: drop-shadow(0 0 2em #747bff);
+}
+
+.logo.react:hover {
+  filter: drop-shadow(0 0 2em #61dafb);
+}
+:root {
+  --bg-canvas: #1e1e1e;
+  --bg-header: #242424;
+  --bg-surface: #2e2e2e;
+  --bg-hover: #3a3a3a;
+  --border-subtle: #353535;
+  --text-primary: #eaeaea;
+  --text-muted: #9e9e9e;
+  --accent: #3584e4;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Cantarell", "Inter", sans-serif;
+  user-select: none;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* Single 42px Top Header Bar */
+.header-bar {
+  height: 42px;
+  min-height: 42px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border-subtle);
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 0 8px;
+  gap: 8px;
+}
+
+.header-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.header-group:last-child {
+  justify-content: flex-end;
+}
+
+.header-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 45vw;
+}
+
+.icon-btn {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.icon-btn:hover {
+  background: var(--bg-hover);
+}
+
+.icon-btn.active {
+  background: var(--bg-surface);
+  border-color: #4a4a4a;
+  color: #ffffff;
+}
+
+.page-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 0 6px;
+  height: 26px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.page-input {
+  width: 34px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: center;
+  outline: none;
+}
+
+.zoom-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 26px;
+  background-color: var(--bg-surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239e9e9e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 0 22px 0 8px;
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+}
+
+.zoom-select:hover {
+  background-color: var(--bg-hover);
+}
+
+.zoom-select option {
+  background: var(--bg-header);
+  color: var(--text-primary);
+}
+/* Main Workspace */
+.workspace {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+.viewer-scroll {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 18px 24px;
+  gap: 16px;
+  background: var(--bg-canvas);
+}
+
+.pdf-page-wrapper {
+  background: #ffffff;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  line-height: 0;
+}
+
+.empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--text-muted);
+}
+
+.open-btn {
+  padding: 8px 18px;
+  border-radius: 6px;
+  border: 1px solid #444;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.open-btn:hover {
+  background: var(--bg-hover);
+}
+
+/* Thumbnail Sidebar (Chrome / Google PDF Viewer style) */
+.thumbnail-sidebar {
+  width: 190px;
+  min-width: 190px;
+  background: #202020;
+  border-right: 1px solid var(--border-subtle);
+  overflow-y: auto;
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.thumb-item {
+  background: transparent;
+  border: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  padding: 0;
+  outline: none;
+}
+
+.thumb-canvas-wrap {
+  background: #ffffff;
+  border: 3px solid transparent;
+  border-radius: 2px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  line-height: 0;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
+  opacity: 0.85;
+}
+
+.thumb-item:hover .thumb-canvas-wrap {
+  opacity: 1;
+}
+
+.thumb-item.active .thumb-canvas-wrap {
+  border-color: var(--accent);
+  opacity: 1;
+}
+
+.thumb-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.thumb-item.active .thumb-label {
+  color: var(--text-primary);
+  font-weight: 600;
+}

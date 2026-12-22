@@ -1,5 +1,11 @@
 import { ThumbnailSidebar } from "./components/ThumbnailSidebar";
+import { EditToolbar, EditTool } from "./components/EditToolbar";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeFile } from "@tauri-apps/plugin-fs";
+import { Annotation } from "./types/annotations";
+import { exportEditedPdf } from "./utils/pdfSave";
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readFile } from "@tauri-apps/plugin-fs";
 import * as pdfjsLib from "pdfjs-dist";
@@ -17,6 +23,11 @@ import { PdfViewer } from "./components/PdfViewer";
 import "./App.css";
 
 export default function App() {
+  const [rawBytes, setRawBytes] = useState<Uint8Array | null>(null);
+  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [rotations, setRotations] = useState<Record<number, number>>({});
+  const [deletedPages, setDeletedPages] = useState<Set<number>>(new Set());
+  
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [fileName, setFileName] = useState<string>("PDF Studio");
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -25,6 +36,7 @@ export default function App() {
   const [scale, setScale] = useState<number>(1.0);
 
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const startupFileRequestedRef = useRef(false);
   const viewerScrollRef = useRef<HTMLDivElement | null>(null);
   const scaleRef = useRef(scale);
   const zoomAnchorRef = useRef<{
@@ -38,6 +50,9 @@ export default function App() {
   // Toggles reserved for Phase 2 & Phase 3
   const [showSidebar, setShowSidebar] = useState(false);
   const [editMode, setEditMode] = useState(false);
+  const [activeTool, setActiveTool] = useState<EditTool>("select");
+  const [editColor, setEditColor] = useState<string>("#f6d32d");
+  const [isDirty, setIsDirty] = useState(false);
   const [showRag, setShowRag] = useState(false);
 
   const scrollToPage = useCallback((page: number) => {
@@ -54,25 +69,102 @@ export default function App() {
     setPageInput(String(page));
   }, []);
 
-  const handleOpenPdf = useCallback(async () => {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
-    });
-    if (!selected || typeof selected !== "string") return;
-
-    const bytes = await readFile(selected);
+  const loadPdfFromPath = useCallback(async (
+    selected: string,
+    startupBytes?: Uint8Array
+  ) => {
+    const bytes = startupBytes ?? await readFile(selected);
+    const storedBytes = bytes.slice();
     const loadingTask = pdfjsLib.getDocument({ data: bytes });
     const doc = await loadingTask.promise;
 
     const name = selected.split(/[\\/]/).pop() || "Document.pdf";
     pageRefs.current.clear();
+    setRawBytes(storedBytes);
+    setAnnotations([]);
+    setRotations({});
+    setDeletedPages(new Set());
+    setIsDirty(false);
     setPdfDoc(doc);
     setFileName(name);
     setNumPages(doc.numPages);
     setCurrentPage(1);
     setPageInput("1");
   }, []);
+
+  const handleOpenPdf = useCallback(async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+    });
+    if (!selected || typeof selected !== "string") return;
+    await loadPdfFromPath(selected);
+  }, [loadPdfFromPath]);
+
+  useEffect(() => {
+    if (startupFileRequestedRef.current) return;
+    startupFileRequestedRef.current = true;
+
+    void invoke<string | null>("get_startup_file")
+      .then(async (filePath) => {
+        if (filePath) {
+          const bytes = await invoke<number[]>("read_startup_pdf_bytes");
+          await loadPdfFromPath(filePath, new Uint8Array(bytes));
+        }
+      })
+      .catch((error) => console.error("Failed to open startup PDF:", error));
+  }, [loadPdfFromPath]);
+  
+  const handleAddAnnotation = (annot: Annotation) => {
+    setAnnotations((prev) => [...prev, annot]);
+    setIsDirty(true);
+  };
+
+  const handleUndo = () => {
+    setAnnotations((prev) => prev.slice(0, -1));
+    setIsDirty(true);
+  };
+
+  const handleDeleteAnnotation = (id: string) => {
+    setAnnotations((prev) => prev.filter((annotation) => annotation.id !== id));
+    setIsDirty(true);
+  };
+
+  const handleRotatePage = () => {
+    setRotations((prev) => ({
+      ...prev,
+      [currentPage]: ((prev[currentPage] || 0) + 90) % 360,
+    }));
+    setIsDirty(true);
+  };
+
+  const handleDeletePage = () => {
+    if (numPages - deletedPages.size <= 1) return;
+    setDeletedPages((prev) => {
+      const next = new Set(prev);
+      next.add(currentPage);
+      return next;
+    });
+    setIsDirty(true);
+  };
+
+  const handleSavePdf = async () => {
+    if (!rawBytes) return;
+    const targetPath = await save({
+      defaultPath: fileName.replace(/\.pdf$/i, "-edited.pdf"),
+      filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+    });
+    if (!targetPath) return;
+
+    const editedBytes = await exportEditedPdf(
+      rawBytes,
+      annotations,
+      rotations,
+      deletedPages
+    );
+    await writeFile(targetPath, editedBytes);
+    setIsDirty(false);
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -307,6 +399,21 @@ export default function App() {
         </div>
       </header>
 
+      {editMode && pdfDoc && (
+        <EditToolbar
+          activeTool={activeTool}
+          onSelectTool={setActiveTool}
+          color={editColor}
+          onColorChange={setEditColor}
+          onRotatePage={handleRotatePage}
+          onDeletePage={handleDeletePage}
+          onUndo={handleUndo}
+          canUndo={annotations.length > 0}
+          onSave={handleSavePdf}
+          isDirty={isDirty}
+        />
+      )}
+
       <main className="workspace">
         {pdfDoc ? (
           <>
@@ -321,6 +428,14 @@ export default function App() {
               <PdfViewer
                 pdfDoc={pdfDoc}
                 scale={scale}
+                rotations={rotations}
+                deletedPages={deletedPages}
+                editMode={editMode}
+                activeTool={activeTool}
+                editColor={editColor}
+                annotations={annotations}
+                onAddAnnotation={handleAddAnnotation}
+                onDeleteAnnotation={handleDeleteAnnotation}
                 onPageChange={handlePageVisible}
                 pageRefs={pageRefs}
               />

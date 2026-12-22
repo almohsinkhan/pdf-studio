@@ -1,3 +1,44 @@
+@import "pdfjs-dist/web/pdf_viewer.css";
+
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.textLayer span,
+.textLayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.textLayer ::selection {
+  background: rgba(53, 132, 228, 0.35);
+}
+
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: -1;
+  cursor: default;
+  user-select: none;
+}
+
+.textLayer.selecting .endOfContent {
+  top: 0;
+}
+
 .logo.vite:hover {
   filter: drop-shadow(0 0 2em #747bff);
 }
@@ -29,7 +70,6 @@ html, body, #root {
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: -apple-system, BlinkMacSystemFont, "Cantarell", "Inter", sans-serif;
-  user-select: none;
 }
 
 .app-shell {
@@ -252,4 +292,280 @@ html, body, #root {
 .thumb-item.active .thumb-label {
   color: var(--text-primary);
   font-weight: 600;
+}
+
+/* Hidden-by-Default Slide-Down Edit Toolbar */
+.edit-toolbar {
+  height: 38px;
+  min-height: 38px;
+  background: #2a2a2a;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 8px;
+  overflow-x: auto;
+  animation: slideDown 0.14s ease-out;
+}
+
+@keyframes slideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.edit-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.edit-divider {
+  width: 1px;
+  height: 20px;
+  background: #404040;
+  margin: 0 2px;
+}
+
+.edit-spacer {
+  flex: 1;
+}
+
+.tool-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tool-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tool-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.tool-btn.danger:hover:not(:disabled) {
+  background: rgba(224, 27, 36, 0.25);
+  color: #ff7b7b;
+}
+
+.tool-btn.save-btn.dirty {
+  background: #2ec27e;
+  color: #111111;
+  font-weight: 600;
+}
+
+.color-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.color-swatch.active {
+  border-color: #ffffff;
+  transform: scale(1.1);
+}
+
+/* Custom Dark Right-Click Context Menu */
+.context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 170px;
+  background: #2b2b2b;
+  border: 1px solid #424242;
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-menu-item {
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  padding: 6px 10px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.context-menu-item:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.context-menu-item.danger:hover {
+  background: #c01c28;
+  color: #ffffff;
+}
+
+/* Tiny hover tooltip for inline PDF text notes */
+/* Polished hover popover for inline PDF notes */
+.note-tooltip {
+  position: absolute;
+  z-index: 50;
+  width: max-content;
+  min-width: min(160px, calc(100% - 16px));
+  max-width: min(260px, calc(100% - 16px));
+  max-height: min(220px, calc(100% - 16px));
+  overflow: auto;
+  background: rgba(34, 34, 34, 0.96);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f2f2f2;
+  border: 1px solid #484848;
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  pointer-events: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  animation: noteFadeIn 0.12s ease-out;
+}
+
+.note-tooltip-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #a8a8a8;
+}
+
+.note-tooltip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+@keyframes noteFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Custom dark inline popover for adding a note */
+.note-editor-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.note-editor-box {
+  width: min(320px, calc(100vw - 32px));
+  background: #262626;
+  border: 1px solid #444;
+  border-radius: 8px;
+  padding: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: noteFadeIn 0.12s ease-out;
+}
+
+.note-editor-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.note-editor-textarea {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  background: #1c1c1c;
+  color: var(--text-primary);
+  border: 1px solid #3f3f3f;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-family: inherit;
+  line-height: 1.4;
+  outline: none;
+}
+
+.note-editor-textarea:focus {
+  border-color: var(--accent);
+}
+
+.note-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.note-editor-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 5px;
+  border: 1px solid #444;
+  background: #333;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.note-editor-btn:hover {
+  background: #3f3f3f;
+}
+
+.note-editor-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.note-editor-btn.primary:hover {
+  filter: brightness(1.08);
 }

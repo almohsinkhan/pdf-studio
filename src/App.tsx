@@ -20,6 +20,20 @@ import {
   Plus,
 } from "lucide-react";
 import { PdfViewer } from "./components/PdfViewer";
+import {
+  AskPdfSidebar,
+  type ChatMessage,
+  type RagConfig,
+} from "./components/AskPdfSidebar";
+import {
+  askPdfWithLlm,
+  buildPdfContext,
+  extractCitations,
+  extractPdfPages,
+  ocrScannedPages,
+  PDF_NOT_FOUND_RESPONSE,
+  type PdfExtractionResult,
+} from "./utils/pdfRag";
 import "./App.css";
 
 export default function App() {
@@ -37,6 +51,13 @@ export default function App() {
 
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const startupFileRequestedRef = useRef(false);
+  const ragRequestIdRef = useRef(0);
+  const pdfLoadIdRef = useRef(0);
+  const ragExtractionRef = useRef<{
+    pdfDoc: pdfjsLib.PDFDocumentProxy;
+    promise: Promise<PdfExtractionResult>;
+    result: PdfExtractionResult | null;
+  } | null>(null);
   const viewerScrollRef = useRef<HTMLDivElement | null>(null);
   const scaleRef = useRef(scale);
   const zoomAnchorRef = useRef<{
@@ -54,6 +75,14 @@ export default function App() {
   const [editColor, setEditColor] = useState<string>("#f6d32d");
   const [isDirty, setIsDirty] = useState(false);
   const [showRag, setShowRag] = useState(false);
+  const [ragMessages, setRagMessages] = useState<ChatMessage[]>([]);
+  const [ragLoading, setRagLoading] = useState(false);
+  const [scannedPages, setScannedPages] = useState<number[]>([]);
+  const [ocrProgress, setOcrProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [ocrError, setOcrError] = useState<string | null>(null);
 
   const scrollToPage = useCallback((page: number) => {
     const el = pageRefs.current.get(page);
@@ -79,18 +108,186 @@ export default function App() {
     const doc = await loadingTask.promise;
 
     const name = selected.split(/[\\/]/).pop() || "Document.pdf";
+    ragRequestIdRef.current += 1;
+    pdfLoadIdRef.current += 1;
+    ragExtractionRef.current = null;
     pageRefs.current.clear();
     setRawBytes(storedBytes);
     setAnnotations([]);
     setRotations({});
     setDeletedPages(new Set());
     setIsDirty(false);
+    setRagMessages([]);
+    setRagLoading(false);
+    setScannedPages([]);
+    setOcrProgress(null);
+    setOcrError(null);
     setPdfDoc(doc);
     setFileName(name);
     setNumPages(doc.numPages);
     setCurrentPage(1);
     setPageInput("1");
   }, []);
+
+  const handleRunOcr = async () => {
+    if (!pdfDoc || scannedPages.length === 0 || ocrProgress !== null) return;
+
+    const doc = pdfDoc;
+    const loadId = pdfLoadIdRef.current;
+    setOcrError(null);
+    setOcrProgress({ done: 0, total: scannedPages.length });
+
+    try {
+      let cache = ragExtractionRef.current;
+      let extraction =
+        cache?.pdfDoc === doc
+          ? cache.result ?? (await cache.promise)
+          : await extractPdfPages(doc);
+      if (loadId !== pdfLoadIdRef.current) return;
+
+      if (!cache || cache.pdfDoc !== doc) {
+        cache = {
+          pdfDoc: doc,
+          promise: Promise.resolve(extraction),
+          result: extraction,
+        };
+        ragExtractionRef.current = cache;
+      } else {
+        cache.result = extraction;
+      }
+
+      const pagesToOcr = extraction.scannedPages;
+      if (pagesToOcr.length === 0) {
+        setScannedPages([]);
+        setOcrProgress(null);
+        return;
+      }
+      setOcrProgress({ done: 0, total: pagesToOcr.length });
+
+      const ocrPages = await ocrScannedPages(
+        doc,
+        pagesToOcr,
+        (done, total) => setOcrProgress({ done, total })
+      );
+      if (loadId !== pdfLoadIdRef.current) return;
+
+      const ocrByPage = new Map(ocrPages.map(({ page, text }) => [page, text]));
+      extraction = {
+        pages: extraction.pages.map((page) =>
+          ocrByPage.has(page.page)
+            ? { ...page, text: ocrByPage.get(page.page) ?? "" }
+            : page
+        ),
+        scannedPages: extraction.scannedPages.filter(
+          (page) => !ocrByPage.has(page)
+        ),
+      };
+      cache.result = extraction;
+      setScannedPages(extraction.scannedPages);
+    } catch (error) {
+      if (loadId === pdfLoadIdRef.current) {
+        setOcrError(
+          error instanceof Error ? error.message : "An unexpected OCR error occurred."
+        );
+      }
+    } finally {
+      if (loadId === pdfLoadIdRef.current) setOcrProgress(null);
+    }
+  };
+
+  const handleAskPdf = async (question: string, config: RagConfig) => {
+    const requestId = ++ragRequestIdRef.current;
+    const history = ragMessages;
+    setRagMessages((previous) => [
+      ...previous,
+      { id: crypto.randomUUID(), role: "user", content: question },
+    ]);
+    setRagLoading(true);
+
+    try {
+      if (!pdfDoc) throw new Error("Open a PDF before asking a question.");
+
+      let extractionCache = ragExtractionRef.current;
+      if (!extractionCache || extractionCache.pdfDoc !== pdfDoc) {
+        extractionCache = {
+          pdfDoc,
+          promise: extractPdfPages(pdfDoc),
+          result: null,
+        };
+        ragExtractionRef.current = extractionCache;
+      }
+
+      let extraction = extractionCache.result;
+      if (!extraction) {
+        try {
+          extraction = await extractionCache.promise;
+          if (ragExtractionRef.current === extractionCache) {
+            extractionCache.result = extraction;
+            setScannedPages(extraction.scannedPages);
+          }
+        } catch (error) {
+          if (ragExtractionRef.current === extractionCache) {
+            ragExtractionRef.current = null;
+          }
+          throw error;
+        }
+      }
+
+      if (requestId !== ragRequestIdRef.current) return;
+      const pdfContext = buildPdfContext(question, extraction, history);
+      if (!pdfContext.isRelevant) {
+        setRagMessages((previous) => [
+          ...previous,
+          {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            content: PDF_NOT_FOUND_RESPONSE,
+          },
+        ]);
+        return;
+      }
+
+      const answer = await askPdfWithLlm(
+        question,
+        pdfContext.contextText,
+        config,
+        history
+      );
+      if (requestId !== ragRequestIdRef.current) return;
+
+      setRagMessages((previous) => [
+        ...previous,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: answer,
+          citations: extractCitations(
+            answer,
+            pdfDoc.numPages,
+            pdfContext.pageNumbers
+          ),
+        },
+      ]);
+    } catch (error) {
+      if (requestId === ragRequestIdRef.current) {
+        setRagMessages((previous) => [
+          ...previous,
+          {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            content:
+              error instanceof Error
+                ? error.message
+                : "An unexpected error occurred while answering your question.",
+          },
+        ]);
+      }
+    } finally {
+      if (requestId === ragRequestIdRef.current) {
+        setRagLoading(false);
+      }
+    }
+  };
 
   const handleOpenPdf = useCallback(async () => {
     const selected = await open({
@@ -114,7 +311,7 @@ export default function App() {
       })
       .catch((error) => console.error("Failed to open startup PDF:", error));
   }, [loadPdfFromPath]);
-  
+
   const handleAddAnnotation = (annot: Annotation) => {
     setAnnotations((prev) => [...prev, annot]);
     setIsDirty(true);
@@ -440,6 +637,20 @@ export default function App() {
                 pageRefs={pageRefs}
               />
             </div>
+            {showRag && (
+              <AskPdfSidebar
+                onClose={() => setShowRag(false)}
+                onJumpToPage={scrollToPage}
+                messages={ragMessages}
+                onSendMessage={handleAskPdf}
+                isLoading={ragLoading}
+                pageCount={numPages}
+                scannedPages={scannedPages}
+                onRunOcr={handleRunOcr}
+                ocrProgress={ocrProgress}
+                ocrError={ocrError}
+              />
+            )}
           </>
         ) : (
           <div className="empty-state">

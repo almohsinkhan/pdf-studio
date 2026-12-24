@@ -5,7 +5,12 @@ PDF Studio is a local-first desktop PDF reader with optional AI-powered document
 ## Features
 
 - Read PDFs with page navigation, zoom, and page thumbnails.
-- Highlight, add text and freehand annotations, rotate or delete pages, and save edited PDFs.
+- Find text across a PDF with keyboard navigation and highlighted matches.
+- Switch between continuous and single-page views, use two-page spreads, and enable PDF-only night mode.
+- Highlight selected text or add notes from the PDF's right-click context menu.
+- Edit PDFs from Tools with draggable text and image annotations, formatting, cropping, and flattened export.
+- Switch between Read and Tools workspaces. Tools can merge, split, rotate, and remove PDF pages; add watermarks and page numbers; convert PDFs and images; and open the Rearrange Pages workspace.
+- Use the toolbar menu to print, save a copy, open the containing folder, view document properties, and see keyboard shortcuts.
 - Ask questions about an open PDF using local Ollama or an OpenAI-compatible API.
 - Retrieve document context with a TypeScript BM25 search pipeline; no vector database or embedding model is required.
 - Detect pages with little or no embedded text and optionally run OCR.
@@ -67,6 +72,10 @@ Open a PDF and select **Ask PDF** to open the Q&A sidebar. Choose a mode:
 The app extracts and searches PDF text locally. In API mode, document text is sent to the configured provider as context; short documents may be sent in full. The API key and AI settings are saved in the app's local storage. Use Off mode to avoid AI requests, or Ollama with a local endpoint to keep requests on your machine.
 
 For scanned or image-based pages, choose **Run OCR** in the sidebar. OCR requires Tesseract to be installed and available on the system `PATH`.
+
+The toolbar menu also provides continuous/single-page and dual-page viewing, odd-page placement, PDF-only night mode, printing, Save As, and document properties. View preferences are saved in local storage. Use **F11** to toggle fullscreen.
+
+Use **Ctrl+F** (or **Cmd+F** on macOS) or the magnifying-glass toolbar button to find text. Press **Enter** and **Shift+Enter** to move between matches.
 
 ## How it works
 

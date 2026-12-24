@@ -151,6 +151,39 @@ fn read_startup_pdf_bytes() -> Result<Vec<u8>, String> {
         .map_err(|error| format!("Failed to read startup PDF '{}': {error}", path.display()))
 }
 
+#[tauri::command]
+fn open_containing_folder(path: String) -> Result<(), String> {
+    let file_path = PathBuf::from(path);
+    let folder = file_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(folder);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg(folder);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("explorer");
+        command.arg(folder);
+        command
+    };
+
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Failed to open containing folder: {error}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -161,7 +194,8 @@ pub fn run() {
             greet,
             get_startup_file,
             read_startup_pdf_bytes,
-            ocr_image_bytes
+            ocr_image_bytes,
+            open_containing_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

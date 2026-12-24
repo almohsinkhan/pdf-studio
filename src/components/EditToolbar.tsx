@@ -16,6 +16,7 @@ export type EditTool = "select" | "highlight" | "text" | "draw" | "image" | "era
 interface EditToolbarProps {
   activeTool: EditTool;
   onSelectTool: (tool: EditTool) => void;
+  onPickImage: () => void;
   color: string;
   onColorChange: (color: string) => void;
   onRotatePage: () => void;
@@ -31,6 +32,7 @@ const SWATCHES = ["#f6d32d", "#ff7800", "#e01b24", "#3584e4", "#2ec27e", "#1c1c1
 export function EditToolbar({
   activeTool,
   onSelectTool,
+  onPickImage,
   color,
   onColorChange,
   onRotatePage,
@@ -92,7 +94,10 @@ export function EditToolbar({
         <button
           className={`tool-btn ${activeTool === "image" ? "active" : ""}`}
           title="Insert Image"
-          onClick={() => onSelectTool("image")}
+          onClick={() => {
+            onSelectTool("image");
+            onPickImage();
+          }}
         >
           <ImageIcon size={14} />
           <span>Image</span>

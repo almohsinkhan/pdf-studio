@@ -1,47 +1,257 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { Annotation } from "../types/annotations";
-import { EditTool } from "./EditToolbar";
+import type {
+  Annotation,
+  ImageAnnotation,
+  TextAnnotation,
+  TextAnnotationStyle,
+} from "../types/annotations";
+import type { EditTool } from "./EditToolbar";
+import {
+  ImageAnnotationLayer,
+  type ImageAnnotationChanges,
+} from "./ImageAnnotationLayer";
+import {
+  TextAnnotationLayer,
+  type TextAnnotationChanges,
+} from "./TextAnnotationLayer";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
+
+const EMPTY_ANNOTATIONS: Annotation[] = [];
+const PLACEHOLDER_TEXT_STYLE: TextAnnotationStyle = {
+  fontFamily: "sans",
+  fontSize: 12,
+  bold: false,
+  italic: false,
+  underline: false,
+  color: "#000000",
+};
+
+export interface FindMatchPosition {
+  page: number;
+  matchIndexOnPage: number;
+}
+
+export interface PdfWatermarkOverlay {
+  text: string;
+  opacity: number;
+  fontSize: number;
+  angle: number;
+  color: string;
+  pages: ReadonlySet<number>;
+}
+
+export interface PdfPageNumberOverlay {
+  position:
+    | "top-left"
+    | "top-center"
+    | "top-right"
+    | "bottom-left"
+    | "bottom-center"
+    | "bottom-right";
+  startNum: number;
+  fontSize: number;
+  format: "number" | "page" | "fraction";
+  pages: ReadonlySet<number>;
+}
+
+interface TextNodeSegment {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+function escapeFindQuery(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function updateFindHighlights(
+  textLayer: HTMLDivElement,
+  query: string,
+  caseSensitive: boolean,
+  activeMatchIndexOnPage: number | null
+) {
+  for (const mark of textLayer.querySelectorAll("mark.pdf-find-match")) {
+    mark.replaceWith(document.createTextNode(mark.textContent ?? ""));
+  }
+  textLayer.normalize();
+
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) return;
+
+  const spans = Array.from(textLayer.querySelectorAll("span")).filter(
+    (span) => span.textContent
+  );
+  const segments: TextNodeSegment[] = [];
+  let pageText = "";
+
+  for (const [spanIndex, span] of spans.entries()) {
+    if (spanIndex > 0) pageText += " ";
+    const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const textNode = node as Text;
+        const start = pageText.length;
+        pageText += textNode.data;
+        segments.push({ node: textNode, start, end: pageText.length });
+      }
+      node = walker.nextNode();
+    }
+  }
+
+  const pattern = new RegExp(
+    trimmedQuery.split(/\s+/).map(escapeFindQuery).join("\\s+"),
+    caseSensitive ? "g" : "gi"
+  );
+  const matches = Array.from(pageText.matchAll(pattern), (match) => ({
+    start: match.index ?? 0,
+    end: (match.index ?? 0) + match[0].length,
+  }));
+
+  for (let matchIndex = matches.length - 1; matchIndex >= 0; matchIndex -= 1) {
+    const match = matches[matchIndex];
+    let firstSegment = 0;
+    let segmentEnd = segments.length;
+    while (firstSegment < segmentEnd) {
+      const middle = Math.floor((firstSegment + segmentEnd) / 2);
+      if (segments[middle].end <= match.start) firstSegment = middle + 1;
+      else segmentEnd = middle;
+    }
+
+    let afterLastSegment = firstSegment;
+    segmentEnd = segments.length;
+    while (afterLastSegment < segmentEnd) {
+      const middle = Math.floor((afterLastSegment + segmentEnd) / 2);
+      if (segments[middle].start < match.end) afterLastSegment = middle + 1;
+      else segmentEnd = middle;
+    }
+
+    for (
+      let segmentIndex = afterLastSegment - 1;
+      segmentIndex >= firstSegment;
+      segmentIndex -= 1
+    ) {
+      const segment = segments[segmentIndex];
+      const start = Math.max(match.start, segment.start);
+      const end = Math.min(match.end, segment.end);
+      if (start >= end) continue;
+
+      const range = document.createRange();
+      range.setStart(segment.node, start - segment.start);
+      range.setEnd(segment.node, end - segment.start);
+      const mark = document.createElement("mark");
+      mark.className = `pdf-find-match${
+        matchIndex === activeMatchIndexOnPage ? " pdf-find-active" : ""
+      }`;
+      range.surroundContents(mark);
+    }
+  }
+
+  if (activeMatchIndexOnPage !== null) {
+    textLayer.querySelector("mark.pdf-find-active")?.scrollIntoView({
+      behavior: "smooth",
+      block: "center",
+    });
+  }
+}
 
 interface PdfPageProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
   scale: number;
   rotation: number;
+  renderCanvas: boolean;
+  placeholderSize: { width: number; height: number };
+  findQuery: string;
+  findCaseSensitive: boolean;
+  activeFindMatchIndexOnPage: number | null;
+  selectedAnnotationId: string | null;
+  textStyleDefaults: TextAnnotationStyle;
   editMode: boolean;
   activeTool: EditTool;
   editColor: string;
   annotations: Annotation[];
+  watermarkOverlay?: PdfWatermarkOverlay | null;
+  pageNumberOverlay?: PdfPageNumberOverlay | null;
   onAddAnnotation: (annot: Annotation) => void;
   onDeleteAnnotation: (id: string) => void;
+  onSelectTextAnnotation: (id: string | null) => void;
+  onUpdateTextAnnotation: (id: string, changes: TextAnnotationChanges) => void;
+  onUpdateImageAnnotation: (
+    id: string,
+    changes: ImageAnnotationChanges
+  ) => void;
+  onDuplicateImageAnnotation: (annotation: ImageAnnotation) => void;
+  onChangeImageOrder: (id: string, toFront: boolean) => void;
   onVisible: (pageNumber: number) => void;
   registerRef: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
-function PdfPage({
+const PdfPage = memo(function PdfPage({
   pdfDoc,
   pageNumber,
   scale,
   rotation,
+  renderCanvas,
+  placeholderSize,
+  findQuery,
+  findCaseSensitive,
+  activeFindMatchIndexOnPage,
+  selectedAnnotationId,
+  textStyleDefaults,
   editMode,
   activeTool,
   editColor,
   annotations,
+  watermarkOverlay,
+  pageNumberOverlay,
   onAddAnnotation,
   onDeleteAnnotation,
+  onSelectTextAnnotation,
+  onUpdateTextAnnotation,
+  onUpdateImageAnnotation,
+  onDuplicateImageAnnotation,
+  onChangeImageOrder,
   onVisible,
   registerRef,
 }: PdfPageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCleanupRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const textLayerCleanupRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
+  const assignCanvasRef = useCallback((canvas: HTMLCanvasElement | null) => {
+    canvasRef.current = canvas;
+    if (canvas) canvasCleanupRef.current = canvas;
+  }, []);
+  const assignTextLayerRef = useCallback((layer: HTMLDivElement | null) => {
+    textLayerRef.current = layer;
+    if (layer) textLayerCleanupRef.current = layer;
+  }, []);
+  const findStateRef = useRef({
+    query: findQuery,
+    caseSensitive: findCaseSensitive,
+    activeMatchIndexOnPage: activeFindMatchIndexOnPage,
+  });
+  findStateRef.current = {
+    query: findQuery,
+    caseSensitive: findCaseSensitive,
+    activeMatchIndexOnPage: activeFindMatchIndexOnPage,
+  };
 
   const [baseSize, setBaseSize] = useState<{ width: number; height: number } | null>(null);
-  const [shouldRender, setShouldRender] = useState(false);
   const renderedKeyRef = useRef<string | null>(null);
   const renderedDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
 
@@ -101,25 +311,18 @@ function PdfPage({
   }, [pageNumber, registerRef]);
 
   useEffect(() => {
-    let cancelled = false;
-    pdfDoc.getPage(pageNumber).then((page) => {
-      if (cancelled) return;
-      const vp = page.getViewport({ scale: 1, rotation: (page.rotate + rotation) % 360 });
-      setBaseSize({ width: vp.width, height: vp.height });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [pdfDoc, pageNumber, rotation]);
+    if (!textLayerRef.current) return;
+    updateFindHighlights(
+      textLayerRef.current,
+      findQuery,
+      findCaseSensitive,
+      activeFindMatchIndexOnPage
+    );
+  }, [findQuery, findCaseSensitive, activeFindMatchIndexOnPage]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-
-    const nearObserver = new IntersectionObserver(
-      (entries) => setShouldRender(entries[0].isIntersecting),
-      { rootMargin: "600px 0px 600px 0px", threshold: 0 }
-    );
 
     const activeObserver = new IntersectionObserver(
       (entries) => {
@@ -128,87 +331,134 @@ function PdfPage({
       { rootMargin: "-40% 0px -40% 0px", threshold: 0 }
     );
 
-    nearObserver.observe(el);
     activeObserver.observe(el);
     return () => {
-      nearObserver.disconnect();
       activeObserver.disconnect();
     };
   }, [pageNumber, onVisible]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!renderCanvas) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    void pdfDoc
+      .getPage(pageNumber)
+      .then((page) => {
+        if (cancelled) return;
+        const viewport = page.getViewport({
+          scale: 1,
+          rotation: (page.rotate + rotation) % 360,
+        });
+        setBaseSize({ width: viewport.width, height: viewport.height });
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          console.error(`Failed to measure page ${pageNumber}:`, error);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, pageNumber, rotation, renderCanvas]);
 
   // Render Canvas + TextLayer together
   useEffect(() => {
     const renderKey = `${scale}-${rotation}`;
     if (
-      !shouldRender ||
+      !renderCanvas ||
       (renderedDocRef.current === pdfDoc && renderedKeyRef.current === renderKey)
     ) {
       return;
     }
     let cancelled = false;
 
-    const timer = window.setTimeout(async () => {
-      const page = await pdfDoc.getPage(pageNumber);
-      if (cancelled || !canvasRef.current || !textLayerRef.current) return;
+    const timer = window.setTimeout(() => {
+      let task: pdfjsLib.RenderTask | null = null;
+      void (async () => {
+        try {
+          const page = await pdfDoc.getPage(pageNumber);
+          if (cancelled || !canvasRef.current || !textLayerRef.current) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const viewport = page.getViewport({
-        scale,
-        rotation: (page.rotate + rotation) % 360,
-      });
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const viewport = page.getViewport({
+            scale,
+            rotation: (page.rotate + rotation) % 360,
+          });
 
-      const canvas = canvasRef.current;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
+          const canvas = canvasRef.current;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return;
 
-      if (renderTaskRef.current) renderTaskRef.current.cancel();
+          canvas.width = Math.floor(viewport.width * dpr);
+          canvas.height = Math.floor(viewport.height * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          task = page.render({ canvas, canvasContext: ctx, viewport });
+          renderTaskRef.current = task;
+          await task.promise;
+          if (cancelled || !textLayerRef.current) return;
 
-      const task = page.render({ canvas, canvasContext: ctx, viewport });
-      renderTaskRef.current = task;
+          const textContent = await page.getTextContent();
+          if (cancelled || !textLayerRef.current) return;
 
-      try {
-        await task.promise;
-        if (cancelled || !textLayerRef.current) return;
+          const textContainer = textLayerRef.current;
+          textContainer.innerHTML = "";
+          textContainer.style.setProperty("--scale-factor", String(scale));
+          textContainer.style.setProperty("--total-scale-factor", String(scale));
 
-        // Build selectable text layer right over the canvas
-        const textContent = await page.getTextContent();
-        if (cancelled || !textLayerRef.current) return;
+          const textLayer = new pdfjsLib.TextLayer({
+            textContentSource: textContent,
+            container: textContainer,
+            viewport,
+          });
+          await textLayer.render();
+          updateFindHighlights(
+            textContainer,
+            findStateRef.current.query,
+            findStateRef.current.caseSensitive,
+            findStateRef.current.activeMatchIndexOnPage
+          );
 
-        const textContainer = textLayerRef.current;
-        textContainer.innerHTML = "";
-        textContainer.style.setProperty("--scale-factor", String(scale));
-        textContainer.style.setProperty("--total-scale-factor", String(scale));
+          const endOfContent = document.createElement("div");
+          endOfContent.className = "endOfContent";
+          textContainer.appendChild(endOfContent);
 
-        const textLayer = new pdfjsLib.TextLayer({
-          textContentSource: textContent,
-          container: textContainer,
-          viewport,
-        });
-        await textLayer.render();
-
-        const endOfContent = document.createElement("div");
-        endOfContent.className = "endOfContent";
-        textContainer.appendChild(endOfContent);
-
-        renderedDocRef.current = pdfDoc;
-        renderedKeyRef.current = renderKey;
-      } catch (err: unknown) {
-        if ((err as { name?: string })?.name !== "RenderingCancelledException") {
-          console.error(`Error rendering page ${pageNumber}:`, err);
+          renderedDocRef.current = pdfDoc;
+          renderedKeyRef.current = renderKey;
+        } catch (err: unknown) {
+          const name = (err as { name?: string })?.name;
+          if (
+            !cancelled &&
+            name !== "RenderingCancelledException" &&
+            name !== "AbortException"
+          ) {
+            console.error(`Error rendering page ${pageNumber}:`, err);
+          }
+        } finally {
+          if (task && renderTaskRef.current === task) renderTaskRef.current = null;
         }
-      }
-    }, 60);
+      })();
+    }, 120);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       renderTaskRef.current?.cancel();
+      renderTaskRef.current = null;
+      renderedDocRef.current = null;
+      renderedKeyRef.current = null;
+      if (canvasCleanupRef.current) {
+        canvasCleanupRef.current.width = 0;
+        canvasCleanupRef.current.height = 0;
+      }
+      if (textLayerCleanupRef.current) textLayerCleanupRef.current.replaceChildren();
     };
-  }, [pdfDoc, pageNumber, scale, rotation, shouldRender]);
+  }, [pdfDoc, pageNumber, scale, rotation, renderCanvas]);
 
   const getSelectionLineRects = (rangeOverride?: Range | null) => {
     if (!containerRef.current) return [];
@@ -389,12 +639,6 @@ function PdfPage({
     const selectedText = selection && !selection.isCollapsed ? selection.toString() : "";
     const hasSelection = Boolean(selectedText.trim());
     const annotation = getAnnotationAtPoint(e.clientX, e.clientY);
-    if (!hasSelection && !annotation) {
-      selectionRangeRef.current = null;
-      setCtxMenu(null);
-      return;
-    }
-
     e.preventDefault();
     selectionRangeRef.current =
       hasSelection && selection && selection.rangeCount > 0
@@ -415,27 +659,24 @@ function PdfPage({
     });
   };
 
-  // Click to place text annotation
-  const handlePageClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!editMode || activeTool !== "text" || !containerRef.current) return;
-    if (getAnnotationAtPoint(e.clientX, e.clientY)) return;
-    const rect = containerRef.current.getBoundingClientRect();
-    const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
-
-    const text = window.prompt("Enter text to place on page:");
-    if (text && text.trim()) {
-      onAddAnnotation({
-        id: crypto.randomUUID(),
-        type: "text",
-        page: pageNumber,
-        x,
-        y,
-        text: text.trim(),
-        color: editColor,
-        fontSize: 14,
-      });
-    }
+  const addNoteAtContextPoint = () => {
+    const pageRect = containerRef.current?.getBoundingClientRect();
+    if (!pageRect?.width || !pageRect.height || !ctxMenu) return;
+    const left = Math.max(0, Math.min(0.96, (ctxMenu.x - pageRect.left) / pageRect.width));
+    const top = Math.max(0, Math.min(0.96, (ctxMenu.y - pageRect.top) / pageRect.height));
+    setNoteDraft({
+      rects: [
+        {
+          left,
+          top,
+          right: Math.min(1, left + 0.04),
+          bottom: Math.min(1, top + 0.04),
+        },
+      ],
+      text: "",
+    });
+    selectionRangeRef.current = null;
+    setCtxMenu(null);
   };
 
   const handleCopyText = async (text: string) => {
@@ -486,8 +727,9 @@ function PdfPage({
     setDraftPoints([]);
   };
 
-  const width = baseSize ? Math.floor(baseSize.width * scale) : undefined;
-  const height = baseSize ? Math.floor(baseSize.height * scale) : undefined;
+  const pageSize = baseSize ?? placeholderSize;
+  const width = pageSize.width ? Math.floor(pageSize.width * scale) : undefined;
+  const height = pageSize.height ? Math.floor(pageSize.height * scale) : undefined;
   const isDrawing = editMode && activeTool === "draw";
   const isErasing = editMode && activeTool === "eraser";
 
@@ -524,26 +766,33 @@ function PdfPage({
       data-page={pageNumber}
       style={{ width, height, position: "relative" }}
       onMouseUp={handleTextMouseUp}
-      onClick={handlePageClick}
       onDoubleClick={handleHighlightDoubleClick}
       onContextMenu={handleContextMenu}
     >
-      {/* Layer 1: Rendered PDF pixels */}
-      <canvas
-        ref={canvasRef}
-        style={{ width: "100%", height: "100%", display: "block" }}
-      />
+      {renderCanvas ? (
+        <>
+          {/* Layer 1: Rendered PDF pixels */}
+          <canvas
+            ref={assignCanvasRef}
+            style={{ width: "100%", height: "100%", display: "block" }}
+          />
 
-      {/* Layer 2: Real selectable PDF text layer */}
-      <div
-        ref={textLayerRef}
-        className="textLayer"
-        style={{ pointerEvents: isDrawing ? "none" : "auto" }}
-        onMouseDown={(e) => e.currentTarget.classList.add("selecting")}
-        onMouseUp={(e) => e.currentTarget.classList.remove("selecting")}
-        onMouseLeave={(e) => e.currentTarget.classList.remove("selecting")}
-      />
+          {/* Layer 2: Real selectable PDF text layer */}
+          <div
+            ref={assignTextLayerRef}
+            className="textLayer"
+            style={{ pointerEvents: isDrawing ? "none" : "auto" }}
+            onMouseDown={(e) => e.currentTarget.classList.add("selecting")}
+            onMouseUp={(e) => e.currentTarget.classList.remove("selecting")}
+            onMouseLeave={(e) => e.currentTarget.classList.remove("selecting")}
+          />
+        </>
+      ) : (
+        <div className="pdf-page-render-placeholder" aria-hidden="true" />
+      )}
 
+      {renderCanvas && (
+        <>
       {/* Layer 3: Saved Highlights & Freehand Drawings SVG */}
       <svg
         viewBox="0 0 100 100"
@@ -592,6 +841,7 @@ function PdfPage({
               />
             );
           }
+
           if (a.type === "draw") {
             const isHovered = isErasing && hoveredAnnotationId === a.id;
             return (
@@ -673,31 +923,76 @@ function PdfPage({
           );
         })}
 
-      {/* Layer 4: Placed text annotations */}
-      {annotations
-        .filter((a) => a.type === "text")
-        .map((a) => {
-          if (a.type !== "text") return null;
-          return (
-            <div
-              key={a.id}
-              style={{
-                position: "absolute",
-                left: `${a.x * 100}%`,
-                top: `${a.y * 100}%`,
-                color: a.color,
-                fontSize: `${a.fontSize * scale}px`,
-                lineHeight: 1.1,
-                whiteSpace: "pre",
-                pointerEvents: "none",
-                zIndex: 4,
-                fontFamily: "Helvetica, Arial, sans-serif",
-              }}
-            >
-              {a.text}
-            </div>
-          );
-        })}
+      <TextAnnotationLayer
+        pageNumber={pageNumber}
+        pageWidth={width ?? 0}
+        pageHeight={height ?? 0}
+        scale={scale}
+        annotations={annotations.filter(
+          (annotation): annotation is TextAnnotation => annotation.type === "text"
+        )}
+        editMode={editMode}
+        activeTool={activeTool}
+        selectedAnnotationId={selectedAnnotationId}
+        defaultStyle={textStyleDefaults}
+        onPageActivate={() => onVisible(pageNumber)}
+        onSelect={onSelectTextAnnotation}
+        onAdd={onAddAnnotation}
+        onUpdate={onUpdateTextAnnotation}
+        onDelete={onDeleteAnnotation}
+      />
+
+      <ImageAnnotationLayer
+        pageNumber={pageNumber}
+        pageWidth={width ?? 0}
+        pageHeight={height ?? 0}
+        annotations={annotations.filter(
+          (annotation): annotation is ImageAnnotation =>
+            annotation.type === "image"
+        )}
+        editMode={editMode}
+        activeTool={activeTool}
+        selectedAnnotationId={selectedAnnotationId}
+        onSelect={onSelectTextAnnotation}
+        onUpdate={onUpdateImageAnnotation}
+        onDelete={onDeleteAnnotation}
+        onDuplicate={onDuplicateImageAnnotation}
+        onChangeOrder={onChangeImageOrder}
+      />
+
+      {watermarkOverlay?.pages.has(pageNumber) && (
+        <div
+          className="pdf-viewer-watermark-overlay"
+          style={{
+            opacity: watermarkOverlay.opacity,
+            color: watermarkOverlay.color,
+            fontSize: watermarkOverlay.fontSize * scale,
+            transform: `rotate(${watermarkOverlay.angle}deg)`,
+          }}
+        >
+          {watermarkOverlay.text}
+        </div>
+      )}
+      {pageNumberOverlay?.pages.has(pageNumber) && (() => {
+        const number = pageNumberOverlay.startNum + pageNumber - 1;
+        const text =
+          pageNumberOverlay.format === "page"
+            ? `Page ${number}`
+            : pageNumberOverlay.format === "fraction"
+              ? `${number} / ${pdfDoc.numPages}`
+              : String(number);
+        return (
+          <div
+            className={`pdf-viewer-page-number-overlay ${pageNumberOverlay.position}`}
+            style={{
+              fontSize: pageNumberOverlay.fontSize * scale,
+              padding: 18 * scale,
+            }}
+          >
+            {text}
+          </div>
+        );
+      })()}
 
       {hoveredNote && (
         <div
@@ -763,6 +1058,15 @@ function PdfPage({
                 Add Note
               </button>
             </>
+          )}
+          {!ctxMenu.hasSelection && !ctxMenu.hitAnnotationId && (
+            <button
+              className="context-menu-item"
+              role="menuitem"
+              onClick={addNoteAtContextPoint}
+            >
+              Add Note Here
+            </button>
           )}
 
           {ctxMenu.hitAnnotationId && (
@@ -848,21 +1152,75 @@ function PdfPage({
           </div>
         </div>
       )}
+        </>
+      )}
     </div>
   );
-}
+}, (previous, next) => {
+  const basePropsMatch =
+    previous.pdfDoc === next.pdfDoc &&
+    previous.pageNumber === next.pageNumber &&
+    previous.scale === next.scale &&
+    previous.rotation === next.rotation &&
+    previous.renderCanvas === next.renderCanvas &&
+    previous.placeholderSize.width === next.placeholderSize.width &&
+    previous.placeholderSize.height === next.placeholderSize.height &&
+    previous.onVisible === next.onVisible &&
+    previous.registerRef === next.registerRef;
+  if (!basePropsMatch) return false;
+  if (!previous.renderCanvas && !next.renderCanvas) return true;
+  return (
+    previous.findQuery === next.findQuery &&
+    previous.findCaseSensitive === next.findCaseSensitive &&
+    previous.activeFindMatchIndexOnPage === next.activeFindMatchIndexOnPage &&
+    previous.selectedAnnotationId === next.selectedAnnotationId &&
+    previous.textStyleDefaults === next.textStyleDefaults &&
+    previous.editMode === next.editMode &&
+    previous.activeTool === next.activeTool &&
+    previous.editColor === next.editColor &&
+    previous.annotations === next.annotations &&
+    previous.watermarkOverlay === next.watermarkOverlay &&
+    previous.pageNumberOverlay === next.pageNumberOverlay &&
+    previous.onAddAnnotation === next.onAddAnnotation &&
+    previous.onDeleteAnnotation === next.onDeleteAnnotation &&
+    previous.onSelectTextAnnotation === next.onSelectTextAnnotation &&
+    previous.onUpdateTextAnnotation === next.onUpdateTextAnnotation &&
+    previous.onUpdateImageAnnotation === next.onUpdateImageAnnotation &&
+    previous.onDuplicateImageAnnotation === next.onDuplicateImageAnnotation &&
+    previous.onChangeImageOrder === next.onChangeImageOrder
+  );
+});
 
-interface PdfViewerProps {
+export interface PdfViewerProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   scale: number;
   rotations: Record<number, number>;
   deletedPages: Set<number>;
+  currentPage: number;
+  continuous: boolean;
+  dual: boolean;
+  oddPagesLeft: boolean;
+  findQuery: string;
+  findCaseSensitive: boolean;
+  activeFindMatch: FindMatchPosition | null;
+  selectedAnnotationId: string | null;
+  textStyleDefaults: TextAnnotationStyle;
   editMode: boolean;
   activeTool: EditTool;
   editColor: string;
   annotations: Annotation[];
+  watermarkOverlay?: PdfWatermarkOverlay | null;
+  pageNumberOverlay?: PdfPageNumberOverlay | null;
   onAddAnnotation: (annot: Annotation) => void;
   onDeleteAnnotation: (id: string) => void;
+  onSelectTextAnnotation: (id: string | null) => void;
+  onUpdateTextAnnotation: (id: string, changes: TextAnnotationChanges) => void;
+  onUpdateImageAnnotation: (
+    id: string,
+    changes: ImageAnnotationChanges
+  ) => void;
+  onDuplicateImageAnnotation: (annotation: ImageAnnotation) => void;
+  onChangeImageOrder: (id: string, toFront: boolean) => void;
   onPageChange: (page: number) => void;
   pageRefs: { current: Map<number, HTMLDivElement> };
 }
@@ -872,43 +1230,170 @@ export function PdfViewer({
   scale,
   rotations,
   deletedPages,
+  currentPage,
+  continuous,
+  dual,
+  oddPagesLeft,
+  findQuery,
+  findCaseSensitive,
+  activeFindMatch,
+  selectedAnnotationId,
+  textStyleDefaults,
   editMode,
   activeTool,
   editColor,
   annotations,
+  watermarkOverlay,
+  pageNumberOverlay,
   onAddAnnotation,
   onDeleteAnnotation,
+  onSelectTextAnnotation,
+  onUpdateTextAnnotation,
+  onUpdateImageAnnotation,
+  onDuplicateImageAnnotation,
+  onChangeImageOrder,
   onPageChange,
   pageRefs,
 }: PdfViewerProps) {
-  const pages = Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).filter(
-    (p) => !deletedPages.has(p)
+  const [coverPageSize, setCoverPageSize] = useState({ width: 0, height: 0 });
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
+  const onVisible = useCallback(
+    (pageNumber: number) => onPageChangeRef.current(pageNumber),
+    []
   );
+  const registerRef = useCallback(
+    (pageNumber: number, element: HTMLDivElement | null) => {
+      if (element) pageRefs.current.set(pageNumber, element);
+      else pageRefs.current.delete(pageNumber);
+    },
+    [pageRefs]
+  );
+  const annotationsByPage = useMemo(() => {
+    const grouped = new Map<number, Annotation[]>();
+    for (const annotation of annotations) {
+      const current = grouped.get(annotation.page);
+      if (current) current.push(annotation);
+      else grouped.set(annotation.page, [annotation]);
+    }
+    return grouped;
+  }, [annotations]);
 
-  const registerRef = (pageNumber: number, el: HTMLDivElement | null) => {
-    if (el) pageRefs.current.set(pageNumber, el);
-    else pageRefs.current.delete(pageNumber);
-  };
+  useEffect(() => {
+    let cancelled = false;
+    void pdfDoc
+      .getPage(1)
+      .then((page) => {
+        if (cancelled) return;
+        const viewport = page.getViewport({
+          scale: 1,
+          rotation: (page.rotate + (rotations[1] || 0)) % 360,
+        });
+        setCoverPageSize({ width: viewport.width, height: viewport.height });
+      })
+      .catch((error) => console.error("Failed to measure cover page:", error));
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc, rotations]);
+
+  const spreads: (number | null)[][] = [];
+  if (!dual) {
+    for (let page = 1; page <= pdfDoc.numPages; page += 1) {
+      spreads.push([page]);
+    }
+  } else if (oddPagesLeft) {
+    for (let page = 1; page <= pdfDoc.numPages; page += 2) {
+      spreads.push([page, page + 1 <= pdfDoc.numPages ? page + 1 : null]);
+    }
+  } else {
+    spreads.push([null, 1]);
+    for (let page = 2; page <= pdfDoc.numPages; page += 2) {
+      spreads.push([page, page + 1 <= pdfDoc.numPages ? page + 1 : null]);
+    }
+  }
+
+  const availableSpreads = spreads.filter((spread) =>
+    spread.some((page) => page !== null && !deletedPages.has(page))
+  );
+  const visibleSpreads = continuous
+    ? availableSpreads
+    : [
+        availableSpreads.find((spread) => spread.includes(currentPage)) ??
+          availableSpreads[0],
+      ].filter((spread): spread is (number | null)[] => spread !== undefined);
 
   return (
-    <>
-      {pages.map((pageNum) => (
-        <PdfPage
-          key={pageNum}
-          pdfDoc={pdfDoc}
-          pageNumber={pageNum}
-          scale={scale}
-          rotation={rotations[pageNum] || 0}
-          editMode={editMode}
-          activeTool={activeTool}
-          editColor={editColor}
-          annotations={annotations.filter((a) => a.page === pageNum)}
-          onAddAnnotation={onAddAnnotation}
-          onDeleteAnnotation={onDeleteAnnotation}
-          onVisible={onPageChange}
-          registerRef={registerRef}
-        />
+    <div className="pdf-viewer-pages">
+      {visibleSpreads.map((spread, spreadIndex) => (
+        <div
+          className={`pdf-spread ${dual ? "dual" : ""}`}
+          key={`${spreadIndex}-${spread.filter(Boolean).join("-")}`}
+        >
+          {spread.map((pageNum, pageIndex) => {
+            if (pageNum === null) {
+              return (
+                <div
+                  className="pdf-page-placeholder"
+                  key={`blank-${pageIndex}`}
+                  style={coverPageSize}
+                />
+              );
+            }
+            if (deletedPages.has(pageNum)) return null;
+            const renderCanvas =
+              pageNum >= Math.max(1, currentPage - 1) &&
+              pageNum <= Math.min(pdfDoc.numPages, currentPage + 1);
+            const pageAnnotations =
+              renderCanvas
+                ? annotationsByPage.get(pageNum) ?? EMPTY_ANNOTATIONS
+                : EMPTY_ANNOTATIONS;
+            return (
+              <PdfPage
+                key={pageNum}
+                pdfDoc={pdfDoc}
+                pageNumber={pageNum}
+                scale={scale}
+                rotation={rotations[pageNum] || 0}
+                renderCanvas={renderCanvas}
+                placeholderSize={coverPageSize}
+                findQuery={renderCanvas ? findQuery : ""}
+                findCaseSensitive={renderCanvas && findCaseSensitive}
+                activeFindMatchIndexOnPage={
+                  renderCanvas && activeFindMatch?.page === pageNum
+                    ? activeFindMatch.matchIndexOnPage
+                    : null
+                }
+                selectedAnnotationId={
+                  pageAnnotations.some(
+                    (annotation) => annotation.id === selectedAnnotationId
+                  )
+                    ? selectedAnnotationId
+                    : null
+                }
+                textStyleDefaults={
+                  renderCanvas ? textStyleDefaults : PLACEHOLDER_TEXT_STYLE
+                }
+                editMode={renderCanvas && editMode}
+                activeTool={renderCanvas ? activeTool : "select"}
+                editColor={renderCanvas ? editColor : "#000000"}
+                annotations={pageAnnotations}
+                watermarkOverlay={renderCanvas ? watermarkOverlay : null}
+                pageNumberOverlay={renderCanvas ? pageNumberOverlay : null}
+                onAddAnnotation={onAddAnnotation}
+                onDeleteAnnotation={onDeleteAnnotation}
+                onSelectTextAnnotation={onSelectTextAnnotation}
+                onUpdateTextAnnotation={onUpdateTextAnnotation}
+                onUpdateImageAnnotation={onUpdateImageAnnotation}
+                onDuplicateImageAnnotation={onDuplicateImageAnnotation}
+                onChangeImageOrder={onChangeImageOrder}
+                onVisible={onVisible}
+                registerRef={registerRef}
+              />
+            );
+          })}
+        </div>
       ))}
-    </>
+    </div>
   );
 }

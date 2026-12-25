@@ -138,9 +138,17 @@ const PageCard = memo(function PageCard({
       className={`page-studio-card ${page.deleted ? "deleted" : ""} ${
         page.selected ? "selected" : ""
       }`}
-      onDragOver={(event) => event.preventDefault()}
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+      }}
       onDrop={(event) => {
         event.preventDefault();
+        event.stopPropagation();
+        const droppedId = event.dataTransfer.getData("text/plain");
+        if (droppedId) {
+          onDragStart(droppedId);
+        }
         onDrop(page.id);
       }}
     >
@@ -191,7 +199,11 @@ const PageCard = memo(function PageCard({
           draggable
           title="Drag to reorder"
           aria-label={`Drag page ${pageNumber} to reorder`}
-          onDragStart={() => onDragStart(page.id)}
+          onDragStart={(event) => {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", page.id);
+            onDragStart(page.id);
+          }}
         >
           ⠿
         </button>

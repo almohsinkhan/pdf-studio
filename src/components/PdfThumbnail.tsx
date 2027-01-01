@@ -169,18 +169,20 @@ export const PdfThumbnail = memo(function PdfThumbnail({
   );
 });
 
-export function usePdfDocument(bytes: Uint8Array | null) {
+export function usePdfDocument(bytes: Uint8Array | null, password?: string) {
   const [documentState, setDocumentState] = useState<{
     bytes: Uint8Array | null;
+    password?: string;
     pdfDoc: pdfjsLib.PDFDocumentProxy | null;
     loading: boolean;
     error: string | null;
-  }>({ bytes: null, pdfDoc: null, loading: false, error: null });
+  }>({ bytes: null, password: undefined, pdfDoc: null, loading: false, error: null });
 
   useEffect(() => {
     let active = true;
     setDocumentState({
       bytes,
+      password,
       pdfDoc: null,
       loading: !!bytes,
       error: null,
@@ -191,12 +193,16 @@ export function usePdfDocument(bytes: Uint8Array | null) {
       };
     }
 
-    const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+    const loadingTask = pdfjsLib.getDocument({
+      data: bytes.slice(),
+      ...(password !== undefined ? { password } : {}),
+    });
     void loadingTask.promise
       .then((document) => {
         if (active) {
           setDocumentState({
             bytes,
+            password,
             pdfDoc: document,
             loading: false,
             error: null,
@@ -207,6 +213,7 @@ export function usePdfDocument(bytes: Uint8Array | null) {
         if (active) {
           setDocumentState({
             bytes,
+            password,
             pdfDoc: null,
             loading: false,
             error:
@@ -221,11 +228,14 @@ export function usePdfDocument(bytes: Uint8Array | null) {
       active = false;
       void loadingTask.destroy().catch(() => undefined);
     };
-  }, [bytes]);
+  }, [bytes, password]);
 
-  if (documentState.bytes === bytes) return documentState;
+  if (documentState.bytes === bytes && documentState.password === password) {
+    return documentState;
+  }
   return {
     bytes,
+    password,
     pdfDoc: null,
     loading: !!bytes,
     error: null,

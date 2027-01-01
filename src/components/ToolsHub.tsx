@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
   ArrowDown,
@@ -9,12 +10,14 @@ import {
   FilePlus2,
   FileType2,
   Files,
+  Eye,
+  EyeOff,
   ImagePlus,
   Images,
   ListOrdered,
+  LoaderCircle,
   LockKeyhole,
   Minimize2,
-  PanelLeft,
   RotateCw,
   Save,
   Scissors,
@@ -25,13 +28,18 @@ import {
 import type { EditTool } from "./EditToolbar";
 import { PdfViewer, type PdfViewerProps } from "./PdfViewer";
 import PageStudio from "./PageStudio";
+import { PasswordPrompt } from "./PasswordPrompt";
 import type { TextAnnotationStyle } from "../types/annotations";
 import {
   addWatermark,
   addPageNumbers,
+  compressPdf,
+  convertOfficeToPdf,
   imagesToPdf,
   mergePdfs,
   pdfToImages,
+  protectOrUnlockPdf,
+  readPdfMetadata,
   removePages,
   formatPageRanges,
   rotatePdf,
@@ -40,7 +48,9 @@ import {
   splitEveryPage,
   splitEqualParts,
   parsePageSelection,
+  updatePdfMetadata,
 } from "../utils/pdfTools";
+import type { PdfMetadata } from "../utils/pdfTools";
 import {
   getFilePdfCacheKey,
   getPdfCacheKey,
@@ -52,6 +62,7 @@ interface PdfInput {
   name: string;
   bytes: Uint8Array;
   cacheKey: string;
+  password?: string;
 }
 
 interface MergeItem {
@@ -68,10 +79,10 @@ interface ImageItem {
 
 interface ToolsHubProps {
   openPdfBytes: Uint8Array | null;
+  pdfPassword: string | null;
+  pdfBytesDecrypted: boolean;
   openPdfName: string | null;
   openPdfPageCount: number;
-  onOpenNavigation: () => void;
-  onOpenPdf: () => void;
   onSaveOutput: (bytes: Uint8Array, fileName: string) => Promise<boolean>;
   editorProps: Omit<PdfViewerProps, "editMode" | "activeTool"> | null;
   textStyleDefaults: TextAnnotationStyle;
@@ -112,7 +123,19 @@ type PdfSourceToolId =
   | "pdf-images"
   | "page-numbers"
   | "rotate"
-  | "remove";
+  | "remove"
+  | "compress"
+  | "protect"
+  | "metadata";
+
+const EMPTY_PDF_METADATA: PdfMetadata = {
+  title: "",
+  author: "",
+  subject: "",
+  keywords: [],
+  creator: "",
+  producer: "",
+};
 
 const TOOL_CATEGORIES = [
   "All",
@@ -161,7 +184,7 @@ const TOOLS: {
     description: "Reduce file size with Ghostscript",
     category: "Optimize & Security",
     Icon: Minimize2,
-    ready: false,
+    ready: true,
   },
   {
     id: "protect",
@@ -169,7 +192,7 @@ const TOOLS: {
     description: "Add or remove a PDF password",
     category: "Optimize & Security",
     Icon: LockKeyhole,
-    ready: false,
+    ready: true,
   },
   {
     id: "metadata",
@@ -177,7 +200,7 @@ const TOOLS: {
     description: "Update title, author, and subject",
     category: "Edit",
     Icon: FilePenLine,
-    ready: false,
+    ready: true,
   },
   {
     id: "office",
@@ -185,7 +208,7 @@ const TOOLS: {
     description: "Convert DOCX, PPTX, and XLSX",
     category: "Convert",
     Icon: FileType2,
-    ready: false,
+    ready: true,
   },
 ];
 
@@ -622,7 +645,10 @@ function LivePdfPreview({
   source: PdfInput | null;
   overlay: PreviewOverlay;
 }) {
-  const { pdfDoc, loading, error } = usePdfDocument(source?.bytes ?? null);
+  const { pdfDoc, loading, error } = usePdfDocument(
+    source?.bytes ?? null,
+    source?.password
+  );
   const [startPage, setStartPage] = useState(1);
   const [previewWidth, setPreviewWidth] = useState(0);
   const [pageWidths, setPageWidths] = useState<Record<number, number>>({});
@@ -832,7 +858,8 @@ function SplitWorkspace({
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<Feedback | null>(null);
   const { pdfDoc, loading: loadingPdf, error: pdfError } = usePdfDocument(
-    source?.bytes ?? null
+    source?.bytes ?? null,
+    source?.password
   );
 
   useEffect(() => {
@@ -1242,7 +1269,8 @@ function RemovePagesWorkspace({
   const [pageRange, setPageRange] = useState("");
   const pageRangeRef = useRef("");
   const { pdfDoc, loading: loadingPdf, error: pdfError } = usePdfDocument(
-    source?.bytes ?? null
+    source?.bytes ?? null,
+    source?.password
   );
   useEffect(() => {
     pageRangeRef.current = "";
@@ -1484,7 +1512,7 @@ function RearrangeWorkspace({
     pdfDoc,
     loading,
     error: pdfError,
-  } = usePdfDocument(source?.bytes ?? null);
+  } = usePdfDocument(source?.bytes ?? null, source?.password);
 
   useEffect(() => {
     setOrder([]);
@@ -1692,10 +1720,10 @@ function RearrangeWorkspace({
 
 export function ToolsHub({
   openPdfBytes,
+  pdfPassword,
+  pdfBytesDecrypted,
   openPdfName,
   openPdfPageCount,
-  onOpenNavigation,
-  onOpenPdf,
   onSaveOutput,
   editorProps,
   textStyleDefaults,
@@ -1757,10 +1785,44 @@ export function ToolsHub({
   const [pdfImageExports, setPdfImageExports] = useState<
     { page: number; dataUrl: string }[]
   >([]);
+  const [metadataValues, setMetadataValues] =
+    useState<PdfMetadata | null>(EMPTY_PDF_METADATA);
+  const [metadataKeywordsText, setMetadataKeywordsText] = useState("");
+  const [metadataPassword, setMetadataPassword] = useState<string | null>(null);
+  const [compressionLevel, setCompressionLevel] = useState(50);
+  const [compressionResult, setCompressionResult] = useState<{
+    originalBytes: number;
+    compressedBytes: number;
+  } | null>(null);
+  const [protectionMode, setProtectionMode] =
+    useState<"protect" | "unlock">("protect");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [officeFile, setOfficeFile] = useState<{
+    name: string;
+    bytes: Uint8Array;
+    size: number;
+  } | null>(null);
+  const [passwordPrompt, setPasswordPrompt] = useState<{
+    filename: string;
+    incorrect: boolean;
+    onSubmit: (password: string) => void;
+    onCancel: () => void;
+  } | null>(null);
   const [busyTool, setBusyTool] = useState<ToolId | null>(null);
   const [feedback, setFeedback] = useState<Partial<Record<ToolId, Feedback>>>(
     {}
   );
+
+  const updateMetadataField = (
+    field: Exclude<keyof PdfMetadata, "keywords">,
+    value: string
+  ) => {
+    setMetadataValues((previous) => ({
+      ...(previous ?? EMPTY_PDF_METADATA),
+      [field]: value,
+    }));
+  };
 
   const reportError = (tool: ToolId, error: unknown) => {
     setFeedback((previous) => ({
@@ -1838,7 +1900,8 @@ export function ToolsHub({
       const images = await pdfToImages(
         source.bytes,
         imageExportFormat,
-        imageExportScale
+        imageExportScale,
+        source.password
       );
       setPdfImageExports(images);
       setFeedback((previous) => ({
@@ -1860,16 +1923,88 @@ export function ToolsHub({
     tool: PdfSourceToolId
   ) => {
     if (!file) return;
+    let task: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    let taskDestroyed = false;
+    let cancelled = false;
+    let acceptedPassword: string | null = null;
+    setBusyTool(tool);
     try {
       const source = await fileToPdfInput(file);
-      setPdfSources((previous) => ({ ...previous, [tool]: source }));
-      setFeedback((previous) => {
-        const next = { ...previous };
-        delete next[tool];
-        return next;
-      });
+      task = pdfjsLib.getDocument({ data: source.bytes.slice() });
+      task.onPassword = (
+        updatePassword: (password: string) => void,
+        reason: number
+      ) => {
+        setPasswordPrompt({
+          filename: source.name,
+          incorrect:
+            reason === pdfjsLib.PasswordResponses.INCORRECT_PASSWORD,
+          onSubmit: (password) => {
+            acceptedPassword = password;
+            setPasswordPrompt(null);
+            updatePassword(password);
+          },
+          onCancel: () => {
+            cancelled = true;
+            setPasswordPrompt(null);
+            if (task && !taskDestroyed) {
+              taskDestroyed = true;
+              void task.destroy().catch(() => undefined);
+            }
+          },
+        });
+      };
+      await task.promise;
+      if (cancelled) return;
+
+      let sourceBytes = source.bytes;
+      let sourcePassword: string | undefined;
+      let unlockError: unknown;
+      if (acceptedPassword !== null) {
+        try {
+          sourceBytes = await protectOrUnlockPdf(
+            source.bytes,
+            "unlock",
+            acceptedPassword
+          );
+        } catch (cause) {
+          sourcePassword = acceptedPassword;
+          unlockError = cause;
+        }
+      }
+      if (cancelled) return;
+
+      setPdfSources((previous) => ({
+        ...previous,
+        [tool]: { ...source, bytes: sourceBytes, password: sourcePassword },
+      }));
+      if (unlockError) {
+        const detail =
+          unlockError instanceof Error
+            ? unlockError.message
+            : "Unknown decryption error.";
+        setFeedback((previous) => ({
+          ...previous,
+          [tool]: {
+            kind: "error",
+            message: `Opened for viewing, but could not decrypt this PDF for editing: ${detail}`,
+          },
+        }));
+      } else {
+        setFeedback((previous) => {
+          const next = { ...previous };
+          delete next[tool];
+          return next;
+        });
+      }
     } catch (error) {
-      reportError(tool, error);
+      if (!cancelled) reportError(tool, error);
+    } finally {
+      if (task && !taskDestroyed) {
+        taskDestroyed = true;
+        await task.destroy().catch(() => undefined);
+      }
+      setBusyTool(null);
     }
   };
 
@@ -1902,12 +2037,107 @@ export function ToolsHub({
           name: openPdfName,
           bytes: openPdfBytes,
           cacheKey: getPdfCacheKey(openPdfBytes),
+          password: pdfBytesDecrypted ? undefined : pdfPassword ?? undefined,
         }
       : null);
   };
 
+  useEffect(() => {
+    if (selectedTool !== "metadata") return;
+    const source = currentSource("metadata");
+    if (!source) {
+      setMetadataValues(EMPTY_PDF_METADATA);
+      setMetadataKeywordsText("");
+      setMetadataPassword(null);
+      return;
+    }
+
+    let active = true;
+    setMetadataPassword(
+      source.password ??
+        (source.name === openPdfName || source.bytes === openPdfBytes
+          ? pdfPassword
+          : null)
+    );
+    setMetadataValues(EMPTY_PDF_METADATA);
+    setMetadataKeywordsText("");
+    setFeedback((previous) => {
+      const next = { ...previous };
+      delete next.metadata;
+      return next;
+    });
+    void readPdfMetadata(source.bytes)
+      .then((metadata) => {
+        if (active) {
+          setMetadataValues(metadata);
+          const keywords = Array.isArray(metadata.keywords)
+            ? metadata.keywords.filter(
+                (keyword): keyword is string => typeof keyword === "string"
+              )
+            : [];
+          setMetadataKeywordsText(keywords.join(", "));
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) reportError("metadata", error);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    selectedTool,
+    openPdfBytes,
+    openPdfName,
+    pdfPassword,
+    pdfSources.metadata,
+  ]);
+
+  useEffect(() => {
+    if (selectedTool === "compress") setCompressionResult(null);
+  }, [selectedTool, openPdfBytes, openPdfName, pdfSources.compress]);
+
+  const runCompression = async () => {
+    const source = currentSource("compress");
+    if (!source) return;
+    setBusyTool("compress");
+    setCompressionResult(null);
+    setFeedback((previous) => {
+      const next = { ...previous };
+      delete next.compress;
+      return next;
+    });
+    try {
+      const bytes = await compressPdf(source.bytes, compressionLevel);
+      const saved = await onSaveOutput(
+        bytes,
+        `${source.name.replace(/\.pdf$/i, "")}-compressed.pdf`
+      );
+      setCompressionResult({
+        originalBytes: source.bytes.byteLength,
+        compressedBytes: bytes.byteLength,
+      });
+      setFeedback((previous) => ({
+        ...previous,
+        compress: {
+          kind: saved ? "success" : "error",
+          message: saved ? `Saved compressed PDF.` : "Save cancelled.",
+        },
+      }));
+    } catch (error) {
+      reportError("compress", error);
+    } finally {
+      setBusyTool(null);
+    }
+  };
+
   const renderPdfSourcePicker = (tool: PdfSourceToolId) => (
-    <div className="tools-source-picker">
+    <div
+      className={`tools-source-picker ${
+        tool === "compress" || tool === "protect" || tool === "metadata"
+          ? "centered-tools-source-picker"
+          : ""
+      }`}
+    >
       <div className="tools-source-row">
         <label className="tools-file-picker">
           {currentSource(tool) ? "Change PDF" : "Choose PDF"}
@@ -1951,6 +2181,7 @@ export function ToolsHub({
   );
 
   const selectedToolInfo = TOOLS.find((tool) => tool.id === selectedTool);
+  const compressionSource = currentSource("compress");
 
   return (
     <main className="tools-hub">
@@ -1962,14 +2193,6 @@ export function ToolsHub({
               <h1>Tools</h1>
               <p>Simple utilities to work with your documents.</p>
             </div>
-            <button
-              type="button"
-              className="workspace-navigation-button"
-              aria-label="Open navigation"
-              onClick={onOpenNavigation}
-            >
-              <PanelLeft size={16} />
-            </button>
           </header>
           <nav className="tools-category-row" aria-label="Tool categories">
             {TOOL_CATEGORIES.map((category) => (
@@ -2035,14 +2258,6 @@ export function ToolsHub({
               <p className="tools-eyebrow">{selectedToolInfo?.category}</p>
               <h1>{selectedToolInfo?.title}</h1>
             </div>
-            <button
-              type="button"
-              className="workspace-navigation-button"
-              aria-label="Open navigation"
-              onClick={onOpenNavigation}
-            >
-              <PanelLeft size={16} />
-            </button>
           </header>
           {selectedTool === "page-studio" ? null : selectedToolInfo?.ready ? (
             <div
@@ -2088,14 +2303,7 @@ export function ToolsHub({
         <section className="tools-pdf-editor">
           {!editorProps ? (
             <div className="tools-editor-empty">
-              <p>Open a PDF to add text or images.</p>
-              <button
-                type="button"
-                className="tools-primary-button"
-                onClick={onOpenPdf}
-              >
-                Open PDF
-              </button>
+              <p>Open a PDF from the menu to add text or images.</p>
             </div>
           ) : (
             <>
@@ -2937,6 +3145,368 @@ export function ToolsHub({
         />
       )}
 
+      {selectedTool === "metadata" && (
+        <section className="tools-card">
+          <div className="tools-card-title">
+            <FilePenLine size={18} />
+            <div>
+              <h2>Edit PDF metadata</h2>
+              <p>Update the document properties stored inside this PDF.</p>
+            </div>
+          </div>
+          {renderPdfSourcePicker("metadata")}
+          <div className="tools-metadata-grid">
+            <label className="tools-field">
+              <span>Title</span>
+              <input
+                value={
+                  typeof metadataValues?.title === "string"
+                    ? metadataValues.title
+                    : ""
+                }
+                onChange={(event) =>
+                  updateMetadataField("title", event.currentTarget.value)
+                }
+              />
+            </label>
+            <label className="tools-field">
+              <span>Author</span>
+              <input
+                value={
+                  typeof metadataValues?.author === "string"
+                    ? metadataValues.author
+                    : ""
+                }
+                onChange={(event) =>
+                  updateMetadataField("author", event.currentTarget.value)
+                }
+              />
+            </label>
+            <label className="tools-field">
+              <span>Subject</span>
+              <input
+                value={
+                  typeof metadataValues?.subject === "string"
+                    ? metadataValues.subject
+                    : ""
+                }
+                onChange={(event) =>
+                  updateMetadataField("subject", event.currentTarget.value)
+                }
+              />
+            </label>
+            <label className="tools-field">
+              <span>Keywords (comma-separated)</span>
+              <input
+                value={
+                  typeof metadataKeywordsText === "string"
+                    ? metadataKeywordsText
+                    : ""
+                }
+                onChange={(event) =>
+                  setMetadataKeywordsText(event.currentTarget.value)
+                }
+              />
+            </label>
+            <label className="tools-field">
+              <span>Creator</span>
+              <input
+                value={
+                  typeof metadataValues?.creator === "string"
+                    ? metadataValues.creator
+                    : ""
+                }
+                onChange={(event) =>
+                  updateMetadataField("creator", event.currentTarget.value)
+                }
+              />
+            </label>
+            <label className="tools-field">
+              <span>Producer</span>
+              <input
+                value={
+                  typeof metadataValues?.producer === "string"
+                    ? metadataValues.producer
+                    : ""
+                }
+                onChange={(event) =>
+                  updateMetadataField("producer", event.currentTarget.value)
+                }
+              />
+            </label>
+          </div>
+          <button
+            type="button"
+            className="tools-primary-button"
+            disabled={!currentSource("metadata") || busyTool !== null}
+            onClick={() => {
+              const source = currentSource("metadata");
+              if (!source) return;
+              void runTool(
+                "metadata",
+                `${source.name.replace(/\.pdf$/i, "")}-metadata.pdf`,
+                async () => {
+                  const updatedBytes = await updatePdfMetadata(source.bytes, {
+                    ...(metadataValues ?? EMPTY_PDF_METADATA),
+                    keywords: metadataKeywordsText
+                      .split(",")
+                      .map((keyword) => keyword.trim())
+                      .filter(Boolean),
+                  });
+                  return metadataPassword !== null
+                    ? protectOrUnlockPdf(
+                        updatedBytes,
+                        "protect",
+                        metadataPassword
+                      )
+                    : updatedBytes;
+                }
+              );
+            }}
+          >
+            {busyTool === "metadata"
+              ? "Saving..."
+              : "Save Metadata & Download"}
+          </button>
+          <ToolFeedback feedback={feedback.metadata} />
+        </section>
+      )}
+
+      {selectedTool === "compress" && (
+        <section className="tools-card">
+          <div className="tools-card-title">
+            <Minimize2 size={18} />
+            <div>
+              <h2>Compress PDF</h2>
+              <p>Choose a quality preset to balance size and image detail.</p>
+            </div>
+          </div>
+          {renderPdfSourcePicker("compress")}
+          <label className="tools-field tools-compression-slider">
+            <span>Compression level: {compressionLevel}%</span>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={compressionLevel}
+              onChange={(event) => {
+                setCompressionLevel(Number(event.currentTarget.value));
+                setCompressionResult(null);
+              }}
+            />
+            <span className="tools-compression-labels">
+              <span>Higher Quality (0%)</span>
+              <span>Balanced (50%)</span>
+              <span>Smaller Size (100%)</span>
+            </span>
+          </label>
+          {compressionSource && (
+            <div className="tools-compression-estimate" aria-live="polite">
+              <span>
+                Original size:{" "}
+                {formatFileSize(compressionSource.bytes.byteLength)}
+              </span>
+              <strong>
+                Estimated ~
+                {formatFileSize(
+                  Math.round(
+                    compressionSource.bytes.byteLength *
+                      (1 - (compressionLevel / 100) * 0.65)
+                  )
+                )}
+              </strong>
+              <small>Estimate only; actual size varies with text and images.</small>
+            </div>
+          )}
+          <button
+            type="button"
+            className="tools-primary-button"
+            disabled={!currentSource("compress") || busyTool !== null}
+            onClick={() => void runCompression()}
+          >
+            {busyTool === "compress" ? "Compressing..." : "Compress & Save"}
+          </button>
+          {compressionResult && (
+            <p className="tools-compression-result" role="status">
+              {formatFileSize(compressionResult.originalBytes)} →{" "}
+              {formatFileSize(compressionResult.compressedBytes)}
+              {" ("}
+              {compressionResult.originalBytes > 0
+                ? `${Math.abs(
+                    ((compressionResult.originalBytes -
+                      compressionResult.compressedBytes) /
+                      compressionResult.originalBytes) *
+                      100
+                  ).toFixed(1)}% ${
+                    compressionResult.compressedBytes <=
+                    compressionResult.originalBytes
+                      ? "smaller"
+                      : "larger"
+                  }`
+                : "0.0% smaller"}
+              {")"}
+            </p>
+          )}
+          <ToolFeedback feedback={feedback.compress} />
+        </section>
+      )}
+
+      {selectedTool === "protect" && (
+        <section className="tools-card">
+          <div className="tools-card-title">
+            <LockKeyhole size={18} />
+            <div>
+              <h2>Protect / Unlock PDF</h2>
+              <p>Add password encryption or remove an existing password.</p>
+            </div>
+          </div>
+          <div className="tools-mode-toggle" aria-label="Password mode">
+            <button
+              type="button"
+              className={`tools-secondary-button ${
+                protectionMode === "protect" ? "active" : ""
+              }`}
+              aria-pressed={protectionMode === "protect"}
+              onClick={() => setProtectionMode("protect")}
+            >
+              Protect (Add Password)
+            </button>
+            <button
+              type="button"
+              className={`tools-secondary-button ${
+                protectionMode === "unlock" ? "active" : ""
+              }`}
+              aria-pressed={protectionMode === "unlock"}
+              onClick={() => setProtectionMode("unlock")}
+            >
+              Unlock (Remove Password)
+            </button>
+          </div>
+          {renderPdfSourcePicker("protect")}
+          <div className="tools-password-row">
+            <label className="tools-field">
+              <span>
+                {protectionMode === "protect" ? "New password" : "PDF password"}
+              </span>
+              <input
+                type={showPassword ? "text" : "password"}
+                autoComplete={
+                  protectionMode === "protect" ? "new-password" : "current-password"
+                }
+                value={password}
+                onChange={(event) => setPassword(event.currentTarget.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="tools-password-visibility"
+              aria-label={showPassword ? "Hide password" : "Show password"}
+              aria-pressed={showPassword}
+              onClick={() => setShowPassword((visible) => !visible)}
+            >
+              {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+            </button>
+          </div>
+          <button
+            type="button"
+            className="tools-primary-button"
+            disabled={!currentSource("protect") || !password || busyTool !== null}
+            onClick={() => {
+              const source = currentSource("protect");
+              if (!source) return;
+              const action = protectionMode === "protect" ? "protected" : "unlocked";
+              void runTool(
+                "protect",
+                `${source.name.replace(/\.pdf$/i, "")}-${action}.pdf`,
+                () =>
+                  protectOrUnlockPdf(
+                    source.bytes,
+                    protectionMode,
+                    password
+                  )
+              );
+            }}
+          >
+            {busyTool === "protect"
+              ? protectionMode === "protect"
+                ? "Protecting..."
+                : "Unlocking..."
+              : protectionMode === "protect"
+                ? "Protect & Save"
+                : "Unlock & Save"}
+          </button>
+          <ToolFeedback feedback={feedback.protect} />
+        </section>
+      )}
+
+      {selectedTool === "office" && (
+        <section className="tools-card">
+          <div className="tools-card-title">
+            <FileType2 size={18} />
+            <div>
+              <h2>Office → PDF</h2>
+              <p>Convert a Word, PowerPoint, or Excel document locally.</p>
+            </div>
+          </div>
+          <label className="tools-file-picker">
+            {officeFile ? "Choose another document" : "Choose Office document"}
+            <input
+              type="file"
+              accept=".doc,.docx,.ppt,.pptx,.xls,.xlsx,.odt,.ods,.odp,.rtf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.oasis.opendocument.text,application/vnd.oasis.opendocument.spreadsheet,application/vnd.oasis.opendocument.presentation,application/rtf,text/rtf"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (!file) return;
+                void file
+                  .arrayBuffer()
+                  .then((buffer) => {
+                    setOfficeFile({
+                      name: file.name,
+                      bytes: new Uint8Array(buffer),
+                      size: file.size,
+                    });
+                    setFeedback((previous) => {
+                      const next = { ...previous };
+                      delete next.office;
+                      return next;
+                    });
+                  })
+                  .catch((error: unknown) => reportError("office", error));
+              }}
+            />
+          </label>
+          {officeFile && (
+            <p className="tools-source-name">
+              {officeFile.name} · {formatFileSize(officeFile.size)}
+            </p>
+          )}
+          <button
+            type="button"
+            className="tools-primary-button"
+            disabled={!officeFile || busyTool !== null}
+            onClick={() => {
+              if (!officeFile) return;
+              void runTool(
+                "office",
+                `${officeFile.name.replace(/\.[^.]+$/, "")}.pdf`,
+                () => convertOfficeToPdf(officeFile.bytes, officeFile.name)
+              );
+            }}
+          >
+            {busyTool === "office" ? (
+              <>
+                <LoaderCircle className="tools-loading-spinner" size={16} />
+                Converting...
+              </>
+            ) : (
+              "Convert & Save PDF"
+            )}
+          </button>
+          <ToolFeedback feedback={feedback.office} />
+        </section>
+      )}
+
               </div>
             </div>
           ) : (
@@ -2958,12 +3528,23 @@ export function ToolsHub({
         <PageStudio
           openPdfBytes={openPdfBytes}
           openPdfName={openPdfName}
+          pdfPassword={
+            pdfBytesDecrypted ? null : pdfPassword
+          }
           onSaveOutput={onSaveOutput}
           editorProps={editorProps}
           textStyleDefaults={textStyleDefaults}
           onTextStyleChange={onTextStyleChange}
         />
       </div>
+      {passwordPrompt && (
+        <PasswordPrompt
+          filename={passwordPrompt.filename}
+          incorrect={passwordPrompt.incorrect}
+          onSubmit={passwordPrompt.onSubmit}
+          onCancel={passwordPrompt.onCancel}
+        />
+      )}
     </main>
   );
 }

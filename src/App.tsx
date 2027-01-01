@@ -7,35 +7,40 @@ import type {
   TextAnnotationStyle,
 } from "./types/annotations";
 import { exportEditedPdf } from "./utils/pdfSave";
-import { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
+import {
+  lazy,
+  Suspense,
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readFile } from "@tauri-apps/plugin-fs";
 import * as pdfjsLib from "pdfjs-dist";
 import {
-  PanelLeft,
   Search,
   Sparkles,
   FolderOpen,
   Minus,
   Plus,
+  BookOpen,
+  Wrench,
+  Minimize2,
+  Maximize2,
+  X,
 } from "lucide-react";
-import { PdfViewer } from "./components/PdfViewer";
+import { PdfPageOnePreview, PdfViewer } from "./components/PdfViewer";
+import { PasswordPrompt } from "./components/PasswordPrompt";
 import { FindBar } from "./components/FindBar";
-import {
-  NavigationSidebar,
-  type AppMode,
-} from "./components/NavigationSidebar";
-import { ToolsHub } from "./components/ToolsHub";
 import type { TextAnnotationChanges } from "./components/TextAnnotationLayer";
 import type { ImageAnnotationChanges } from "./components/ImageAnnotationLayer";
 import { ToolbarMenu } from "./components/ToolbarMenu";
-import {
-  AskPdfSidebar,
-  type ChatMessage,
-  type RagConfig,
-} from "./components/AskPdfSidebar";
+import { protectOrUnlockPdf } from "./utils/pdfTools";
+import type { ChatMessage, RagConfig } from "./components/AskPdfSidebar";
 import {
   askPdfWithLlm,
   buildPdfContext,
@@ -46,6 +51,15 @@ import {
   type PdfExtractionResult,
 } from "./utils/pdfRag";
 import "./App.css";
+
+const ToolsHub = lazy(() =>
+  import("./components/ToolsHub").then(({ ToolsHub }) => ({ default: ToolsHub }))
+);
+const AskPdfSidebar = lazy(() =>
+  import("./components/AskPdfSidebar").then(({ AskPdfSidebar }) => ({
+    default: AskPdfSidebar,
+  }))
+);
 
 interface FindMatch {
   page: number;
@@ -100,11 +114,28 @@ function findTextMatches(
 
 export default function App() {
   const [rawBytes, setRawBytes] = useState<Uint8Array | null>(null);
+  const [pdfPassword, setPdfPassword] = useState<string | null>(null);
+  const [pdfBytesDecrypted, setPdfBytesDecrypted] = useState(false);
+  const [passwordPrompt, setPasswordPrompt] = useState<{
+    requestId: number;
+    filename: string;
+    incorrect: boolean;
+    onSubmit: (password: string) => void;
+    onCancel: () => void;
+  } | null>(null);
+  const [loadingDocument, setLoadingDocument] = useState(false);
+  const [showLoadingIndicator, setShowLoadingIndicator] = useState(false);
+  const [pdfOpenError, setPdfOpenError] = useState<string | null>(null);
+  const [pdfUnlockWarning, setPdfUnlockWarning] = useState<string | null>(null);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [rotations, setRotations] = useState<Record<number, number>>({});
   const [deletedPages, setDeletedPages] = useState<Set<number>>(new Set());
   
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [startupPagePreview, setStartupPagePreview] =
+    useState<ArrayBuffer | null>(null);
+  const [firstPageRenderedDoc, setFirstPageRenderedDoc] =
+    useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [fileName, setFileName] = useState<string>("PDF Studio");
   const [pdfPath, setPdfPath] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -129,8 +160,18 @@ export default function App() {
   const [nightMode, setNightMode] = useState(
     () => localStorage.getItem("pdf_studio_night_mode") === "true"
   );
+  const [theme, setTheme] = useState<"light" | "dark">(
+    () => (localStorage.getItem("pdf_studio_theme") === "light" ? "light" : "dark")
+  );
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [mode, setMode] = useState<AppMode>("read");
+  const [mode, setMode] = useState<"read" | "tools">("read");
+  const [toolsHubRequested, setToolsHubRequested] = useState(false);
+  const [showMinMaxButtons, setShowMinMaxButtons] = useState(() => {
+    const stored = localStorage.getItem("pdf_studio_show_min_max_buttons");
+    return stored === null
+      ? !navigator.userAgent.includes("Linux")
+      : stored === "true";
+  });
   const [askPdfSidebarWidth, setAskPdfSidebarWidth] = useState(
     getInitialAskPdfSidebarWidth
   );
@@ -144,15 +185,48 @@ export default function App() {
     startWidth: number;
     currentWidth: number;
   } | null>(null);
+  const mainWindowShownRef = useRef(false);
+  const startupPdfLaunchRef = useRef(false);
+  const startupPreviewPendingRef = useRef(false);
   const startupFileRequestedRef = useRef(false);
   const ragRequestIdRef = useRef(0);
   const pdfLoadIdRef = useRef(0);
+  const pdfOpenRequestIdRef = useRef(0);
+  const pendingPdfTaskRef =
+    useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
+  const pdfDocumentCacheRef = useRef(
+    new Map<
+      string,
+      {
+        pdfDoc: pdfjsLib.PDFDocumentProxy;
+        loadingTask: pdfjsLib.PDFDocumentLoadingTask;
+        bytes: Uint8Array;
+        password: string | null;
+        bytesDecrypted: boolean;
+        fileName: string;
+      }
+    >()
+  );
+  const firstPageRenderedRef = useRef(false);
+  const firstPageRenderedDocRef =
+    useRef<pdfjsLib.PDFDocumentProxy | null>(null);
+  const firstPageRenderWaitersRef = useRef(new Set<() => void>());
   const ragExtractionRef = useRef<{
     pdfDoc: pdfjsLib.PDFDocumentProxy;
     promise: Promise<PdfExtractionResult>;
     result: PdfExtractionResult | null;
   } | null>(null);
   const viewerScrollRef = useRef<HTMLDivElement | null>(null);
+  const showMainWindow = useCallback(async () => {
+    if (mainWindowShownRef.current || !isTauri()) return;
+    mainWindowShownRef.current = true;
+    try {
+      await getCurrentWindow().show();
+    } catch (error) {
+      mainWindowShownRef.current = false;
+      console.error("Failed to show main window:", error);
+    }
+  }, []);
   const scaleRef = useRef(scale);
   const zoomAnchorRef = useRef<{
     pageNumber: number;
@@ -173,6 +247,7 @@ export default function App() {
       startWidth: askPdfSidebarWidth,
       currentWidth: askPdfSidebarWidth,
     };
+
     setIsResizingAskPdfSidebar(true);
   };
 
@@ -202,8 +277,13 @@ export default function App() {
     localStorage.setItem("askPdfSidebarWidth", String(drag.currentWidth));
   };
 
-  // Toggles reserved for Phase 2 & Phase 3
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  useEffect(() => {
+    localStorage.setItem(
+      "pdf_studio_show_min_max_buttons",
+      String(showMinMaxButtons)
+    );
+  }, [showMinMaxButtons]);
+
   const [activeTool, setActiveTool] = useState<EditTool>("select");
   const imageInputRef = useRef<HTMLInputElement>(null);
   const editColor = "#f6d32d";
@@ -291,34 +371,178 @@ export default function App() {
     selected: string,
     startupBytes?: Uint8Array
   ) => {
-    const bytes = startupBytes ?? await readFile(selected);
-    const storedBytes = bytes.slice();
-    const loadingTask = pdfjsLib.getDocument({ data: bytes });
-    const doc = await loadingTask.promise;
-
+    const requestId = ++pdfOpenRequestIdRef.current;
     const name = selected.split(/[\\/]/).pop() || "Document.pdf";
-    ragRequestIdRef.current += 1;
-    pdfLoadIdRef.current += 1;
-    ragExtractionRef.current = null;
-    pageRefs.current.clear();
-    setRawBytes(storedBytes);
-    setAnnotations([]);
-    setRotations({});
-    setDeletedPages(new Set());
-    setSelectedAnnotationId(null);
-    setIsDirty(false);
-    setRagMessages([]);
-    setRagLoading(false);
-    setScannedPages([]);
-    setOcrProgress(null);
-    setOcrError(null);
-    setPdfDoc(doc);
-    setFileName(name);
-    setPdfPath(selected);
-    setNumPages(doc.numPages);
-    setCurrentPage(1);
-    setPageInput("1");
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    let cancelled = false;
+    let acceptedPassword: string | null = null;
+    setLoadingDocument(true);
+    setShowLoadingIndicator(false);
+    setPdfOpenError(null);
+    setPdfUnlockWarning(null);
+    setPasswordPrompt(null);
+
+    const previousTask = pendingPdfTaskRef.current;
+    if (previousTask) void previousTask.destroy().catch(() => undefined);
+    pendingPdfTaskRef.current = null;
+
+    const showDocument = (
+      doc: pdfjsLib.PDFDocumentProxy,
+      workingBytes: Uint8Array,
+      acceptedPassword: string | null,
+      bytesDecrypted: boolean,
+      documentName: string
+    ) => {
+      ragRequestIdRef.current += 1;
+      pdfLoadIdRef.current += 1;
+      ragExtractionRef.current = null;
+      pageRefs.current.clear();
+      firstPageRenderedRef.current =
+        firstPageRenderedDocRef.current === doc;
+      setFirstPageRenderedDoc(firstPageRenderedRef.current ? doc : null);
+      firstPageRenderWaitersRef.current.forEach((resolve) => resolve());
+      firstPageRenderWaitersRef.current.clear();
+      setRawBytes(workingBytes);
+      setPdfPassword(acceptedPassword);
+      setPdfBytesDecrypted(bytesDecrypted);
+      setAnnotations([]);
+      setRotations({});
+      setDeletedPages(new Set());
+      setSelectedAnnotationId(null);
+      setIsDirty(false);
+      setRagMessages([]);
+      setRagLoading(false);
+      setScannedPages([]);
+      setOcrProgress(null);
+      setOcrError(null);
+      setPdfDoc(doc);
+      setFileName(documentName);
+      setPdfPath(selected);
+      setNumPages(doc.numPages);
+      setCurrentPage(1);
+      setPageInput("1");
+    };
+
+    try {
+      const cached = pdfDocumentCacheRef.current.get(selected);
+      if (cached) {
+        pdfDocumentCacheRef.current.delete(selected);
+        pdfDocumentCacheRef.current.set(selected, cached);
+        showDocument(
+          cached.pdfDoc,
+          cached.bytes,
+          cached.password,
+          cached.bytesDecrypted,
+          cached.fileName
+        );
+        return;
+      }
+
+      const bytes = startupBytes ?? await readFile(selected);
+      if (requestId !== pdfOpenRequestIdRef.current) return;
+      const storedBytes = bytes.slice();
+      loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+      pendingPdfTaskRef.current = loadingTask;
+      loadingTask.onPassword = (
+        updatePassword: (password: string) => void,
+        reason: number
+      ) => {
+        if (requestId !== pdfOpenRequestIdRef.current) return;
+        setPasswordPrompt({
+          requestId,
+          filename: name,
+          incorrect:
+            reason === pdfjsLib.PasswordResponses.INCORRECT_PASSWORD,
+          onSubmit: (password) => {
+            acceptedPassword = password;
+            setPasswordPrompt(null);
+            updatePassword(password);
+          },
+          onCancel: () => {
+            cancelled = true;
+            setPasswordPrompt(null);
+            if (pendingPdfTaskRef.current === loadingTask) {
+              pendingPdfTaskRef.current = null;
+              void loadingTask?.destroy().catch(() => undefined);
+            }
+            if (requestId === pdfOpenRequestIdRef.current) {
+              setLoadingDocument(false);
+            }
+          },
+        });
+      };
+
+      const doc = await loadingTask.promise;
+      if (cancelled || requestId !== pdfOpenRequestIdRef.current) return;
+
+      let workingBytes: Uint8Array = storedBytes;
+      let bytesDecrypted = acceptedPassword === null;
+      if (acceptedPassword !== null) {
+        try {
+          workingBytes = await protectOrUnlockPdf(
+            storedBytes,
+            "unlock",
+            acceptedPassword
+          );
+          bytesDecrypted = true;
+        } catch (cause) {
+          bytesDecrypted = false;
+          const detail =
+            cause instanceof Error ? cause.message : "Unknown decryption error.";
+          setPdfUnlockWarning(
+            `Opened for reading, but could not decrypt this PDF for editing: ${detail}`
+          );
+          console.warn("Could not decrypt the opened PDF with qpdf:", cause);
+        }
+      }
+      if (cancelled || requestId !== pdfOpenRequestIdRef.current) return;
+
+      showDocument(doc, workingBytes, acceptedPassword, bytesDecrypted, name);
+      pdfDocumentCacheRef.current.set(selected, {
+        pdfDoc: doc,
+        loadingTask,
+        bytes: workingBytes,
+        password: acceptedPassword,
+        bytesDecrypted,
+        fileName: name,
+      });
+      while (pdfDocumentCacheRef.current.size > 3) {
+        const oldestEntry = pdfDocumentCacheRef.current.entries().next().value;
+        if (!oldestEntry) break;
+        const [oldestPath, oldest] = oldestEntry;
+        pdfDocumentCacheRef.current.delete(oldestPath);
+        void oldest.loadingTask.destroy().catch(() => undefined);
+      }
+    } catch (cause) {
+      if (!cancelled && requestId === pdfOpenRequestIdRef.current) {
+        setPdfOpenError(
+          cause instanceof Error ? cause.message : "Could not open this PDF."
+        );
+      }
+    } finally {
+      if (requestId === pdfOpenRequestIdRef.current) {
+        if (pendingPdfTaskRef.current === loadingTask) {
+          pendingPdfTaskRef.current = null;
+        }
+        setLoadingDocument(false);
+        setPasswordPrompt((current) =>
+          current?.requestId === requestId ? null : current
+        );
+      }
+    }
   }, []);
+
+  const handleFirstPageRendered = useCallback((renderedDoc: pdfjsLib.PDFDocumentProxy) => {
+    firstPageRenderedRef.current = true;
+    firstPageRenderedDocRef.current = renderedDoc;
+    setFirstPageRenderedDoc(renderedDoc);
+    firstPageRenderWaitersRef.current.forEach((resolve) => resolve());
+    firstPageRenderWaitersRef.current.clear();
+    if (startupPdfLaunchRef.current) {
+      startupPreviewPendingRef.current = false;
+      void showMainWindow();
+    }
+  }, [showMainWindow]);
 
   const handleRunOcr = async () => {
     if (!pdfDoc || scannedPages.length === 0 || ocrProgress !== null) return;
@@ -397,6 +621,12 @@ export default function App() {
 
     try {
       if (!pdfDoc) throw new Error("Open a PDF before asking a question.");
+      if (!firstPageRenderedRef.current) {
+        await new Promise<void>((resolve) => {
+          firstPageRenderWaitersRef.current.add(resolve);
+        });
+      }
+      if (requestId !== ragRequestIdRef.current) return;
 
       let extractionCache = ragExtractionRef.current;
       if (!extractionCache || extractionCache.pdfDoc !== pdfDoc) {
@@ -486,8 +716,17 @@ export default function App() {
       filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
     });
     if (!selected || typeof selected !== "string") return;
+    startupPreviewPendingRef.current = false;
+    setStartupPagePreview(null);
     await loadPdfFromPath(selected);
   }, [loadPdfFromPath]);
+
+  useEffect(() => {
+    const fallbackTimer = window.setTimeout(() => {
+      void showMainWindow();
+    }, 450);
+    return () => window.clearTimeout(fallbackTimer);
+  }, [showMainWindow]);
 
   useEffect(() => {
     if (startupFileRequestedRef.current) return;
@@ -495,13 +734,33 @@ export default function App() {
 
     void invoke<string | null>("get_startup_file")
       .then(async (filePath) => {
-        if (filePath) {
-          const bytes = await invoke<number[]>("read_startup_pdf_bytes");
-          await loadPdfFromPath(filePath, new Uint8Array(bytes));
+        if (!filePath) {
+          void showMainWindow();
+          return;
         }
+        startupPdfLaunchRef.current = true;
+        startupPreviewPendingRef.current = true;
+        void invoke<ArrayBuffer>("render_startup_pdf_page_one_preview")
+          .then((preview) => {
+            if (!startupPreviewPendingRef.current) return;
+            if (preview.byteLength === 0) {
+              startupPreviewPendingRef.current = false;
+              return;
+            }
+            setStartupPagePreview(preview);
+          })
+          .catch((error: unknown) => {
+            startupPreviewPendingRef.current = false;
+            console.warn(
+              "Native PDF preview unavailable; using PDF.js rendering:",
+              error
+            );
+          });
+        const bytes = await invoke<ArrayBuffer>("read_startup_pdf_bytes");
+        await loadPdfFromPath(filePath, new Uint8Array(bytes));
       })
       .catch((error) => console.error("Failed to open startup PDF:", error));
-  }, [loadPdfFromPath]);
+  }, [loadPdfFromPath, showMainWindow]);
 
   const handleAddAnnotation = (annot: Annotation) => {
     setAnnotations((prev) => [...prev, annot]);
@@ -677,8 +936,12 @@ export default function App() {
 
   const handleSavePdf = async () => {
     if (!rawBytes) return false;
+    const editableBytes =
+      pdfPassword !== null && !pdfBytesDecrypted
+        ? await protectOrUnlockPdf(rawBytes, "unlock", pdfPassword)
+        : rawBytes;
     const editedBytes = await exportEditedPdf(
-      rawBytes,
+      editableBytes,
       annotations,
       rotations,
       deletedPages
@@ -863,18 +1126,6 @@ export default function App() {
     mode,
   ]);
 
-  useEffect(() => {
-    if (!sidebarOpen) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      setSidebarOpen(false);
-    };
-    window.addEventListener("keydown", closeOnEscape, true);
-    return () => window.removeEventListener("keydown", closeOnEscape, true);
-  }, [sidebarOpen]);
-
   useLayoutEffect(() => {
     scaleRef.current = scale;
 
@@ -981,6 +1232,32 @@ export default function App() {
 
   const activeFindMatch = findMatches[activeFindMatchIndex] ?? null;
 
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("pdf_studio_theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!loadingDocument) {
+      setShowLoadingIndicator(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoadingIndicator(true), 190);
+    return () => window.clearTimeout(timer);
+  }, [loadingDocument]);
+
+  useEffect(
+    () => () => {
+      for (const cached of pdfDocumentCacheRef.current.values()) {
+        void cached.loadingTask.destroy().catch(() => undefined);
+      }
+      pdfDocumentCacheRef.current.clear();
+      firstPageRenderWaitersRef.current.forEach((resolve) => resolve());
+      firstPageRenderWaitersRef.current.clear();
+    },
+    []
+  );
+
   return (
     <div
       className={`app-shell ${
@@ -995,149 +1272,191 @@ export default function App() {
           hidden
           onChange={handleImageFileChange}
         />
-        <NavigationSidebar
-          open={sidebarOpen}
-          mode={mode}
-          onClose={() => setSidebarOpen(false)}
-          onModeChange={setMode}
-          onOpenPdf={handleOpenPdf}
-          onAskPdf={() => {
-            setMode("read");
-            setShowRag(true);
-          }}
-        />
+        <header className="header-bar" data-tauri-drag-region>
+          <div className="header-group" data-tauri-drag-region="false">
+            <div className="page-indicator" data-tauri-drag-region="false">
+              <input
+                className="page-input"
+                value={pdfDoc ? pageInput : "-"}
+                disabled={!pdfDoc}
+                onChange={(e) => setPageInput(e.target.value)}
+                onBlur={commitPageInput}
+                onKeyDown={(e) => e.key === "Enter" && commitPageInput()}
+              />
+              <span>of {pdfDoc ? numPages : "-"}</span>
+            </div>
+            <button
+              className={`icon-btn ${mode === "tools" ? "active" : ""}`}
+              title={mode === "read" ? "Open tools" : "Return to reading"}
+              aria-label={mode === "read" ? "Open tools" : "Return to reading"}
+              aria-pressed={mode === "tools"}
+              onClick={() => {
+                const nextMode = mode === "read" ? "tools" : "read";
+                setMode(nextMode);
+                if (nextMode === "tools") setToolsHubRequested(true);
+              }}
+            >
+              {mode === "tools" ? (
+                <BookOpen size={15} />
+              ) : (
+                <Wrench size={15} />
+              )}
+            </button>
+            <button
+              className={`icon-btn ${showRag ? "active" : ""}`}
+              title="Ask PDF"
+              aria-label="Ask PDF"
+              aria-pressed={showRag}
+              disabled={!pdfDoc}
+              onClick={() => {
+                setMode("read");
+                setShowRag((visible) => !visible);
+              }}
+            >
+              <Sparkles size={15} />
+            </button>
+          </div>
+
+          <div className="header-title" title={fileName} data-tauri-drag-region>
+            {fileName}
+          </div>
+
+          <div className="header-group header-actions" data-tauri-drag-region="false">
+            <button
+              className="icon-btn"
+              title="Zoom out (Ctrl/Cmd + -)"
+              aria-label="Zoom out"
+              disabled={scale <= 0.5}
+              onClick={() => {
+                zoomAnchorRef.current = null;
+                setScale((prev) => Math.max(0.5, +(prev - 0.1).toFixed(2)));
+              }}
+            >
+              <Minus size={15} />
+            </button>
+            <select
+              className="zoom-select"
+              aria-label="Zoom level"
+              value={scale}
+              onChange={(e) => {
+                const nextScale = parseFloat(e.target.value);
+                scaleRef.current = nextScale;
+                zoomAnchorRef.current = null;
+                setScale(nextScale);
+              }}
+            >
+              {![0.7, 0.85, 1.0, 1.25, 1.5, 2.0].includes(scale) && (
+                <option value={scale}>{Math.round(scale * 100)}%</option>
+              )}
+              <option value={0.7}>70%</option>
+              <option value={0.85}>85%</option>
+              <option value={1.0}>100%</option>
+              <option value={1.25}>125%</option>
+              <option value={1.5}>150%</option>
+              <option value={2.0}>200%</option>
+            </select>
+            <button
+              className="icon-btn"
+              title="Zoom in (Ctrl/Cmd + +)"
+              aria-label="Zoom in"
+              disabled={scale >= 3.0}
+              onClick={() => {
+                zoomAnchorRef.current = null;
+                setScale((prev) => Math.min(3.0, +(prev + 0.1).toFixed(2)));
+              }}
+            >
+              <Plus size={15} />
+            </button>
+            <button
+              className={`icon-btn ${findOpen ? "active" : ""}`}
+              title="Find in PDF (Ctrl+F)"
+              aria-label="Find in PDF"
+              aria-pressed={findOpen}
+              onClick={toggleFind}
+            >
+              <Search size={15} />
+            </button>
+            <ToolbarMenu
+              pdfDoc={pdfDoc}
+              fileName={fileName}
+              pageCount={numPages}
+              hasFilePath={Boolean(pdfPath)}
+              isFullscreen={isFullscreen}
+              continuous={continuous}
+              dual={dual}
+              oddPagesLeft={oddPagesLeft}
+              nightMode={nightMode}
+              theme={theme}
+              showMinMaxButtons={showMinMaxButtons}
+              onPrint={() => window.print()}
+              onOpenPdf={handleOpenPdf}
+              onFullscreen={handleFullscreenToggle}
+              onSaveAs={handleSaveAs}
+              onOpenContainingFolder={handleOpenContainingFolder}
+              onContinuousChange={setContinuous}
+              onDualChange={setDual}
+              onOddPagesLeftChange={setOddPagesLeft}
+              onNightModeChange={setNightMode}
+              onThemeChange={setTheme}
+              onShowMinMaxButtonsChange={setShowMinMaxButtons}
+              onRotate={handleRotatePage}
+            />
+            {isTauri() && (
+              <>
+                {showMinMaxButtons && (
+                  <>
+                    <button
+                      className="icon-btn window-control"
+                      title="Minimize"
+                      aria-label="Minimize window"
+                      onClick={() =>
+                        void getCurrentWindow()
+                          .minimize()
+                          .catch((error) =>
+                            console.error("Failed to minimize window:", error)
+                          )
+                      }
+                    >
+                      <Minimize2 size={14} />
+                    </button>
+                    <button
+                      className="icon-btn window-control"
+                      title="Toggle maximize"
+                      aria-label="Toggle maximize window"
+                      onClick={() =>
+                        void getCurrentWindow()
+                          .toggleMaximize()
+                          .catch((error) =>
+                            console.error("Failed to toggle window maximize:", error)
+                          )
+                      }
+                    >
+                      <Maximize2 size={14} />
+                    </button>
+                  </>
+                )}
+                <button
+                  className="icon-btn window-control close"
+                  title="Close"
+                  aria-label="Close window"
+                  onClick={() =>
+                    void getCurrentWindow()
+                      .close()
+                      .catch((error) =>
+                        console.error("Failed to close window:", error)
+                      )
+                  }
+                >
+                  <X size={15} />
+                </button>
+              </>
+            )}
+          </div>
+        </header>
         <div
           className={`read-mode-content ${mode !== "read" ? "mode-panel-hidden" : ""}`}
           aria-hidden={mode !== "read"}
         >
-          <header className="header-bar">
-            {/* Left controls */}
-            <div className="header-group">
-              <button
-                className={`icon-btn ${sidebarOpen ? "active" : ""}`}
-                title="Open navigation"
-                aria-label="Open navigation"
-                aria-expanded={sidebarOpen}
-                onClick={() => setSidebarOpen((open) => !open)}
-              >
-                <PanelLeft size={16} />
-              </button>
-
-              <div className="page-indicator">
-                <input
-                  className="page-input"
-                  value={pdfDoc ? pageInput : "-"}
-                  disabled={!pdfDoc}
-                  onChange={(e) => setPageInput(e.target.value)}
-                  onBlur={commitPageInput}
-                  onKeyDown={(e) => e.key === "Enter" && commitPageInput()}
-                />
-                <span>of {pdfDoc ? numPages : "-"}</span>
-              </div>
-
-            </div>
-
-            {/* Center filename */}
-            <div className="header-title">{fileName}</div>
-
-            {/* Right controls */}
-            <div className="header-group">
-              <button
-                className="icon-btn"
-                title="Zoom out (Ctrl/Cmd + -)"
-                aria-label="Zoom out"
-                disabled={scale <= 0.5}
-                onClick={() => {
-                  zoomAnchorRef.current = null;
-                  setScale((prev) => Math.max(0.5, +(prev - 0.1).toFixed(2)));
-                }}
-              >
-                <Minus size={15} />
-              </button>
-
-              <select
-                className="zoom-select"
-                value={scale}
-                onChange={(e) => {
-                  const nextScale = parseFloat(e.target.value);
-                  scaleRef.current = nextScale;
-                  zoomAnchorRef.current = null;
-                  setScale(nextScale);
-                }}
-              >
-                {![0.7, 0.85, 1.0, 1.25, 1.5, 2.0].includes(scale) && (
-                  <option value={scale}>{Math.round(scale * 100)}%</option>
-                )}
-                <option value={0.7}>70%</option>
-                <option value={0.85}>85%</option>
-                <option value={1.0}>100%</option>
-                <option value={1.25}>125%</option>
-                <option value={1.5}>150%</option>
-                <option value={2.0}>200%</option>
-              </select>
-
-              <button
-                className="icon-btn"
-                title="Zoom in (Ctrl/Cmd + +)"
-                aria-label="Zoom in"
-                disabled={scale >= 3.0}
-                onClick={() => {
-                  zoomAnchorRef.current = null;
-                  setScale((prev) => Math.min(3.0, +(prev + 0.1).toFixed(2)));
-                }}
-              >
-                <Plus size={15} />
-              </button>
-
-              <button
-                className="icon-btn"
-                title="Open PDF (Ctrl+O)"
-                onClick={handleOpenPdf}
-              >
-                <FolderOpen size={15} />
-              </button>
-
-              <button
-                className={`icon-btn ${findOpen ? "active" : ""}`}
-                title="Find in PDF (Ctrl+F)"
-                aria-label="Find in PDF"
-                aria-pressed={findOpen}
-                onClick={toggleFind}
-              >
-                <Search size={15} />
-              </button>
-
-              <button
-                className={`icon-btn ${showRag ? "active" : ""}`}
-                title="Ask PDF (AI / RAG)"
-                onClick={() => setShowRag((v) => !v)}
-              >
-                <Sparkles size={15} />
-              </button>
-
-              <ToolbarMenu
-                pdfDoc={pdfDoc}
-                fileName={fileName}
-                pageCount={numPages}
-                hasFilePath={Boolean(pdfPath)}
-                isFullscreen={isFullscreen}
-                continuous={continuous}
-                dual={dual}
-                oddPagesLeft={oddPagesLeft}
-                nightMode={nightMode}
-                onPrint={() => window.print()}
-                onFullscreen={handleFullscreenToggle}
-                onSaveAs={handleSaveAs}
-                onOpenContainingFolder={handleOpenContainingFolder}
-                onContinuousChange={setContinuous}
-                onDualChange={setDual}
-                onOddPagesLeftChange={setOddPagesLeft}
-                onNightModeChange={setNightMode}
-                onRotate={handleRotatePage}
-              />
-            </div>
-          </header>
-
           {findOpen && (
             <FindBar
               matchCount={findMatches.length}
@@ -1153,42 +1472,81 @@ export default function App() {
           )}
 
           <main className="workspace">
-            {pdfDoc ? (
+            {showLoadingIndicator && (
+              <p className="pdf-loading-indicator" role="status">
+                Opening PDF…
+              </p>
+            )}
+            {pdfOpenError && (
+              <div className="pdf-open-message error" role="alert">
+                {pdfOpenError}
+              </div>
+            )}
+            {pdfUnlockWarning && (
+              <div className="pdf-open-message warning" role="status">
+                {pdfUnlockWarning}
+              </div>
+            )}
+            {pdfDoc || startupPagePreview ? (
               <>
                 <div
-                  className={`viewer-scroll ${nightMode ? "night-mode" : ""}`}
+                  className={`viewer-scroll ${nightMode ? "night-mode" : ""} ${
+                    startupPagePreview ||
+                    (pdfDoc !== null && firstPageRenderedDoc === pdfDoc)
+                      ? "pdf-ready"
+                      : ""
+                  }`}
+                  style={{ position: "relative" }}
                   ref={viewerScrollRef}
                 >
-                  <PdfViewer
-                    pdfDoc={pdfDoc}
-                    scale={scale}
-                    rotations={rotations}
-                    deletedPages={deletedPages}
-                    currentPage={currentPage}
-                    continuous={continuous}
-                    dual={dual}
-                    oddPagesLeft={oddPagesLeft}
-                    findQuery={findQuery}
-                    findCaseSensitive={findCaseSensitive}
-                    activeFindMatch={activeFindMatch}
-                    selectedAnnotationId={selectedAnnotationId}
-                    textStyleDefaults={textStyleDefaults}
-                    editMode={false}
-                    activeTool={activeTool}
-                    editColor={editColor}
-                    annotations={annotations}
-                    onAddAnnotation={handleAddAnnotation}
-                    onDeleteAnnotation={handleDeleteAnnotation}
-                    onSelectTextAnnotation={setSelectedAnnotationId}
-                    onUpdateTextAnnotation={handleUpdateTextAnnotation}
-                    onUpdateImageAnnotation={handleUpdateImageAnnotation}
-                    onDuplicateImageAnnotation={handleDuplicateImageAnnotation}
-                    onChangeImageOrder={handleChangeImageOrder}
-                    onPageChange={handlePageVisible}
-                    pageRefs={pageRefs}
-                  />
+                  {startupPagePreview && (
+                    <PdfPageOnePreview
+                      pngBytes={startupPagePreview}
+                      scale={scale}
+                      visible={
+                        pdfDoc === null || firstPageRenderedDoc !== pdfDoc
+                      }
+                      onLoad={() => void showMainWindow()}
+                      onFadeOut={() => setStartupPagePreview(null)}
+                      onError={() => {
+                        startupPreviewPendingRef.current = false;
+                        setStartupPagePreview(null);
+                      }}
+                    />
+                  )}
+                  {pdfDoc && (
+                    <PdfViewer
+                      pdfDoc={pdfDoc}
+                      onFirstPageRendered={handleFirstPageRendered}
+                      scale={scale}
+                      rotations={rotations}
+                      deletedPages={deletedPages}
+                      currentPage={currentPage}
+                      continuous={continuous}
+                      dual={dual}
+                      oddPagesLeft={oddPagesLeft}
+                      findQuery={findQuery}
+                      findCaseSensitive={findCaseSensitive}
+                      activeFindMatch={activeFindMatch}
+                      selectedAnnotationId={selectedAnnotationId}
+                      textStyleDefaults={textStyleDefaults}
+                      editMode={false}
+                      activeTool={activeTool}
+                      editColor={editColor}
+                      annotations={annotations}
+                      onAddAnnotation={handleAddAnnotation}
+                      onDeleteAnnotation={handleDeleteAnnotation}
+                      onSelectTextAnnotation={setSelectedAnnotationId}
+                      onUpdateTextAnnotation={handleUpdateTextAnnotation}
+                      onUpdateImageAnnotation={handleUpdateImageAnnotation}
+                      onDuplicateImageAnnotation={handleDuplicateImageAnnotation}
+                      onChangeImageOrder={handleChangeImageOrder}
+                      onPageChange={handlePageVisible}
+                      pageRefs={pageRefs}
+                    />
+                  )}
                 </div>
-                {showRag && (
+                {pdfDoc && showRag && (
                   <div
                     className="rag-sidebar-resizable"
                     style={{
@@ -1207,18 +1565,20 @@ export default function App() {
                       onPointerCancel={handleAskPdfResizeEnd}
                       onLostPointerCapture={handleAskPdfResizeEnd}
                     />
-                    <AskPdfSidebar
-                      onClose={() => setShowRag(false)}
-                      onJumpToPage={scrollToPage}
-                      messages={ragMessages}
-                      onSendMessage={handleAskPdf}
-                      isLoading={ragLoading}
-                      pageCount={numPages}
-                      scannedPages={scannedPages}
-                      onRunOcr={handleRunOcr}
-                      ocrProgress={ocrProgress}
-                      ocrError={ocrError}
-                    />
+                    <Suspense fallback={null}>
+                      <AskPdfSidebar
+                        onClose={() => setShowRag(false)}
+                        onJumpToPage={scrollToPage}
+                        messages={ragMessages}
+                        onSendMessage={handleAskPdf}
+                        isLoading={ragLoading}
+                        pageCount={numPages}
+                        scannedPages={scannedPages}
+                        onRunOcr={handleRunOcr}
+                        ocrProgress={ocrProgress}
+                        ocrError={ocrError}
+                      />
+                    </Suspense>
                   </div>
                 )}
               </>
@@ -1237,53 +1597,66 @@ export default function App() {
           className={`tools-mode-content ${mode !== "tools" ? "mode-panel-hidden" : ""}`}
           aria-hidden={mode !== "tools"}
         >
-          <ToolsHub
-            openPdfBytes={rawBytes}
-            openPdfName={pdfDoc ? fileName : null}
-            openPdfPageCount={numPages}
-            onOpenNavigation={() => setSidebarOpen(true)}
-            onOpenPdf={handleOpenPdf}
-            onSaveOutput={handleSaveToolOutput}
-            editorProps={
-              pdfDoc
-                ? {
-                    pdfDoc,
-                    scale,
-                    rotations,
-                    deletedPages,
-                    currentPage,
-                    continuous,
-                    dual,
-                    oddPagesLeft,
-                    findQuery: "",
-                    findCaseSensitive: false,
-                    activeFindMatch: null,
-                    selectedAnnotationId,
-                    textStyleDefaults,
-                    editColor,
-                    annotations,
-                    onAddAnnotation: handleAddAnnotation,
-                    onDeleteAnnotation: handleDeleteAnnotation,
-                    onSelectTextAnnotation: setSelectedAnnotationId,
-                    onUpdateTextAnnotation: handleUpdateTextAnnotation,
-                    onUpdateImageAnnotation: handleUpdateImageAnnotation,
-                    onDuplicateImageAnnotation: handleDuplicateImageAnnotation,
-                    onChangeImageOrder: handleChangeImageOrder,
-                    onPageChange: handlePageVisible,
-                    pageRefs: toolsEditorPageRefs,
-                  }
-                : null
-            }
-            activeTool={activeTool}
-            onEditToolChange={setActiveTool}
-            textStyleDefaults={textStyleDefaults}
-            onTextStyleChange={handleTextStyleChange}
-            onPickImage={() => imageInputRef.current?.click()}
-            onSaveEditedPdf={handleSavePdf}
-            isDirty={isDirty}
-          />
+          {toolsHubRequested && (
+            <Suspense fallback={null}>
+              <ToolsHub
+                openPdfBytes={rawBytes}
+                pdfPassword={pdfPassword}
+                pdfBytesDecrypted={pdfBytesDecrypted}
+                openPdfName={pdfDoc ? fileName : null}
+                openPdfPageCount={numPages}
+                onSaveOutput={handleSaveToolOutput}
+                editorProps={
+                  pdfDoc
+                    ? {
+                        pdfDoc,
+                        scale,
+                        rotations,
+                        deletedPages,
+                        currentPage,
+                        continuous,
+                        dual,
+                        oddPagesLeft,
+                        findQuery: "",
+                        findCaseSensitive: false,
+                        activeFindMatch: null,
+                        selectedAnnotationId,
+                        textStyleDefaults,
+                        editColor,
+                        annotations,
+                        onAddAnnotation: handleAddAnnotation,
+                        onDeleteAnnotation: handleDeleteAnnotation,
+                        onSelectTextAnnotation: setSelectedAnnotationId,
+                        onUpdateTextAnnotation: handleUpdateTextAnnotation,
+                        onUpdateImageAnnotation: handleUpdateImageAnnotation,
+                        onDuplicateImageAnnotation: handleDuplicateImageAnnotation,
+                        onChangeImageOrder: handleChangeImageOrder,
+                        onPageChange: handlePageVisible,
+                        pageRefs: toolsEditorPageRefs,
+                      }
+                    : null
+                }
+                activeTool={activeTool}
+                onEditToolChange={setActiveTool}
+                textStyleDefaults={textStyleDefaults}
+                onTextStyleChange={handleTextStyleChange}
+                onPickImage={() => imageInputRef.current?.click()}
+                onSaveEditedPdf={handleSavePdf}
+                isDirty={isDirty}
+              />
+            </Suspense>
+          )}
         </div>
       </div>
+      {passwordPrompt && (
+        <PasswordPrompt
+          key={`${passwordPrompt.requestId}-${passwordPrompt.incorrect}`}
+          filename={passwordPrompt.filename}
+          incorrect={passwordPrompt.incorrect}
+          onSubmit={passwordPrompt.onSubmit}
+          onCancel={passwordPrompt.onCancel}
+        />
+      )}
     </div>
   );
 }

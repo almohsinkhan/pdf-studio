@@ -27,10 +27,12 @@ import {
   exportStudioPages,
   formatPageRanges,
   parsePageSelection,
+  protectOrUnlockPdf,
   type StudioPage,
   type StudioSourceDoc,
 } from "../utils/pdfTools";
 import { exportEditedPdf } from "../utils/pdfSave";
+import { PasswordPrompt } from "./PasswordPrompt";
 import {
   PdfViewer,
   type PdfPageNumberOverlay,
@@ -104,6 +106,7 @@ interface PageNumberConfig {
 interface PageStudioProps {
   openPdfBytes: Uint8Array | null;
   openPdfName: string | null;
+  pdfPassword: string | null;
   onSaveOutput: (bytes: Uint8Array, fileName: string) => Promise<boolean>;
   editorProps: Omit<PdfViewerProps, "editMode" | "activeTool"> | null;
   textStyleDefaults: TextAnnotationStyle;
@@ -308,6 +311,7 @@ function getImageData(file: File): Promise<{
 export default function PageStudio({
   openPdfBytes,
   openPdfName,
+  pdfPassword,
   onSaveOutput,
   editorProps,
   textStyleDefaults,
@@ -351,6 +355,12 @@ export default function PageStudio({
   const [stageLoading, setStageLoading] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [passwordPrompt, setPasswordPrompt] = useState<{
+    filename: string;
+    incorrect: boolean;
+    onSubmit: (password: string) => void;
+    onCancel: () => void;
+  } | null>(null);
   const [imageOpacity, setImageOpacity] = useState(1);
   const [editTool, setEditTool] = useState<EditTool>("text");
   const draggedPageId = useRef<string | null>(null);
@@ -467,20 +477,83 @@ export default function PageStudio({
     };
   }, [structureSignature]);
 
-  const appendPdf = useCallback(async (bytes: Uint8Array, name: string, key: string) => {
+  const appendPdf = useCallback(async (
+    bytes: Uint8Array,
+    name: string,
+    key: string,
+    initialPassword?: string | null
+  ) => {
     setBusy(true);
     setError(null);
     setStatus(null);
     let task: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    let taskDestroyed = false;
+    let cancelled = false;
+    let acceptedPassword = initialPassword ?? null;
+    let sourcePassword: string | undefined;
+    let workingBytes: Uint8Array = bytes;
+    let decryptedByQpdf = false;
+    if (initialPassword !== undefined && initialPassword !== null) {
+      try {
+        workingBytes = await protectOrUnlockPdf(bytes, "unlock", initialPassword);
+        decryptedByQpdf = true;
+      } catch {
+        sourcePassword = initialPassword;
+      }
+    }
     try {
-      task = pdfjsLib.getDocument({ data: bytes.slice() });
+      task = pdfjsLib.getDocument({
+        data: workingBytes.slice(),
+        ...(sourcePassword !== undefined ? { password: sourcePassword } : {}),
+      });
       sourceTasks.current.add(task);
+      task.onPassword = (
+        updatePassword: (password: string) => void,
+        reason: number
+      ) => {
+        setPasswordPrompt({
+          filename: name,
+          incorrect:
+            reason === pdfjsLib.PasswordResponses.INCORRECT_PASSWORD,
+          onSubmit: (password) => {
+            acceptedPassword = password;
+            setPasswordPrompt(null);
+            updatePassword(password);
+          },
+          onCancel: () => {
+            cancelled = true;
+            setPasswordPrompt(null);
+            if (task && !taskDestroyed) {
+              taskDestroyed = true;
+              void task.destroy().catch(() => undefined);
+            }
+          },
+        });
+      };
       const pdfDoc = await task.promise;
+      if (cancelled) return;
+      if (
+        acceptedPassword !== null &&
+        !decryptedByQpdf &&
+        sourcePassword === undefined
+      ) {
+        try {
+          workingBytes = await protectOrUnlockPdf(
+            workingBytes,
+            "unlock",
+            acceptedPassword
+          );
+          decryptedByQpdf = true;
+        } catch {
+          sourcePassword = acceptedPassword;
+        }
+      }
       const source: StudioSourceDoc = {
         id: `${key}:${crypto.randomUUID()}`,
         name,
-        bytes,
+        bytes: workingBytes,
         pdfDoc,
+        password: sourcePassword,
       };
       const currentSources = sourcesRef.current;
       const currentPages = pagesRef.current;
@@ -506,11 +579,21 @@ export default function PageStudio({
         setCommittedStructure(initialStructure);
         committedStructureRef.current = initialStructure;
       }
+      if (sourcePassword) {
+        setStatus(
+          "Opened for viewing; encryption could not be removed, so PDF edits may require qpdf."
+        );
+      }
     } catch (cause) {
-      setError(messageFromError(cause, "Could not load this PDF."));
+      if (!cancelled) {
+        setError(messageFromError(cause, "Could not load this PDF."));
+      }
       if (task) {
         sourceTasks.current.delete(task);
-        await task.destroy().catch(() => undefined);
+        if (!taskDestroyed) {
+          taskDestroyed = true;
+          await task.destroy().catch(() => undefined);
+        }
       }
     } finally {
       setBusy(false);
@@ -542,9 +625,10 @@ export default function PageStudio({
     void appendPdf(
       openPdfBytes,
       openPdfName || "Document.pdf",
-      getPdfCacheKey(openPdfBytes)
+      getPdfCacheKey(openPdfBytes),
+      pdfPassword
     );
-  }, [appendPdf, openPdfBytes, openPdfName]);
+  }, [appendPdf, openPdfBytes, openPdfName, pdfPassword]);
 
   const resetOrder = useCallback(() => {
     const ranks = new Map(sourcesRef.current.map((source, index) => [source.id, index]));
@@ -1111,6 +1195,14 @@ export default function PageStudio({
 
   return (
     <section className="page-studio unified-page-studio" aria-label="PDF Studio">
+      {passwordPrompt && (
+        <PasswordPrompt
+          filename={passwordPrompt.filename}
+          incorrect={passwordPrompt.incorrect}
+          onSubmit={passwordPrompt.onSubmit}
+          onCancel={passwordPrompt.onCancel}
+        />
+      )}
       <div className="unified-studio-toolbar">
         <div className="unified-studio-tool-group">
           <button

@@ -11,6 +11,10 @@ node_modules
 dist
 dist-ssr
 *.local
+.env*
+*.pdf
+*.tmp
+*.temp
 
 # Editor directories and files
 .vscode/*

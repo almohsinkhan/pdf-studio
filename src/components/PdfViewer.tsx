@@ -195,6 +195,7 @@ interface PdfPageProps {
   onDuplicateImageAnnotation: (annotation: ImageAnnotation) => void;
   onChangeImageOrder: (id: string, toFront: boolean) => void;
   onVisible: (pageNumber: number) => void;
+  onRendered?: () => void;
   registerRef: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
@@ -224,6 +225,7 @@ const PdfPage = memo(function PdfPage({
   onDuplicateImageAnnotation,
   onChangeImageOrder,
   onVisible,
+  onRendered,
   registerRef,
 }: PdfPageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -391,17 +393,40 @@ const PdfPage = memo(function PdfPage({
           });
 
           const canvas = canvasRef.current;
-          const ctx = canvas.getContext("2d");
+          const pageWrapper = containerRef.current;
+          const stagingCanvas = document.createElement("canvas");
+          stagingCanvas.width = Math.floor(viewport.width * dpr);
+          stagingCanvas.height = Math.floor(viewport.height * dpr);
+          const ctx = stagingCanvas.getContext("2d");
           if (!ctx) return;
 
-          canvas.width = Math.floor(viewport.width * dpr);
-          canvas.height = Math.floor(viewport.height * dpr);
+          if (pageWrapper) {
+            pageWrapper.style.width = `${Math.floor(viewport.width)}px`;
+            pageWrapper.style.height = `${Math.floor(viewport.height)}px`;
+          }
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-          task = page.render({ canvas, canvasContext: ctx, viewport });
+          task = page.render({
+            canvas: stagingCanvas,
+            canvasContext: ctx,
+            viewport,
+          });
           renderTaskRef.current = task;
-          await task.promise;
-          if (cancelled || !textLayerRef.current) return;
+          await task.promise.then(() => {
+            if (cancelled) return;
+            canvas.width = stagingCanvas.width;
+            canvas.height = stagingCanvas.height;
+            const displayContext = canvas.getContext("2d");
+            if (!displayContext) {
+              throw new Error("Could not create a display canvas context.");
+            }
+            displayContext.drawImage(stagingCanvas, 0, 0);
+            canvas.dataset.rendered = "true";
+            canvas.style.opacity = "1";
+          });
+          if (cancelled) return;
+          onRendered?.();
+          if (!textLayerRef.current) return;
 
           const textContent = await page.getTextContent();
           if (cancelled || !textLayerRef.current) return;
@@ -443,7 +468,7 @@ const PdfPage = memo(function PdfPage({
           if (task && renderTaskRef.current === task) renderTaskRef.current = null;
         }
       })();
-    }, 120);
+    }, pageNumber === 1 ? 0 : 120);
 
     return () => {
       cancelled = true;
@@ -452,13 +477,13 @@ const PdfPage = memo(function PdfPage({
       renderTaskRef.current = null;
       renderedDocRef.current = null;
       renderedKeyRef.current = null;
-      if (canvasCleanupRef.current) {
+      if (canvasCleanupRef.current && !canvasCleanupRef.current.isConnected) {
         canvasCleanupRef.current.width = 0;
         canvasCleanupRef.current.height = 0;
       }
       if (textLayerCleanupRef.current) textLayerCleanupRef.current.replaceChildren();
     };
-  }, [pdfDoc, pageNumber, scale, rotation, renderCanvas]);
+  }, [pdfDoc, pageNumber, scale, rotation, renderCanvas, onRendered]);
 
   const getSelectionLineRects = (rangeOverride?: Range | null) => {
     if (!containerRef.current) return [];
@@ -774,7 +799,12 @@ const PdfPage = memo(function PdfPage({
           {/* Layer 1: Rendered PDF pixels */}
           <canvas
             ref={assignCanvasRef}
-            style={{ width: "100%", height: "100%", display: "block" }}
+            style={{
+              width: "100%",
+              height: "100%",
+              display: "block",
+              opacity: 0,
+            }}
           />
 
           {/* Layer 2: Real selectable PDF text layer */}
@@ -1166,6 +1196,7 @@ const PdfPage = memo(function PdfPage({
     previous.placeholderSize.width === next.placeholderSize.width &&
     previous.placeholderSize.height === next.placeholderSize.height &&
     previous.onVisible === next.onVisible &&
+    previous.onRendered === next.onRendered &&
     previous.registerRef === next.registerRef;
   if (!basePropsMatch) return false;
   if (!previous.renderCanvas && !next.renderCanvas) return true;
@@ -1193,6 +1224,7 @@ const PdfPage = memo(function PdfPage({
 
 export interface PdfViewerProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
+  onFirstPageRendered?: (pdfDoc: pdfjsLib.PDFDocumentProxy) => void;
   scale: number;
   rotations: Record<number, number>;
   deletedPages: Set<number>;
@@ -1225,8 +1257,76 @@ export interface PdfViewerProps {
   pageRefs: { current: Map<number, HTMLDivElement> };
 }
 
+interface PdfPageOnePreviewProps {
+  pngBytes: ArrayBuffer;
+  scale: number;
+  visible: boolean;
+  onLoad: () => void;
+  onFadeOut: () => void;
+  onError: () => void;
+}
+
+export function PdfPageOnePreview({
+  pngBytes,
+  scale,
+  visible,
+  onLoad,
+  onFadeOut,
+  onError,
+}: PdfPageOnePreviewProps) {
+  const [src, setSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    const previewUrl = URL.createObjectURL(
+      new Blob([pngBytes], { type: "image/png" })
+    );
+    setSrc(previewUrl);
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [pngBytes]);
+
+  if (!src) return null;
+
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        position: "absolute",
+        zIndex: 10,
+        top: 18,
+        left: 0,
+        right: 0,
+        display: "flex",
+        justifyContent: "center",
+        pointerEvents: "none",
+      }}
+    >
+      <img
+        src={src}
+        alt=""
+        onLoad={() => {
+          onLoad();
+          if (!visible) onFadeOut();
+        }}
+        onError={onError}
+        onTransitionEnd={(event) => {
+          if (!visible && event.propertyName === "opacity") onFadeOut();
+        }}
+        style={{
+          display: "block",
+          flex: "0 0 auto",
+          opacity: visible ? 1 : 0,
+          transform: `scale(${(96 / 120) * scale})`,
+          transformOrigin: "top center",
+          transition: "opacity 120ms ease-out",
+        }}
+      />
+    </div>
+  );
+}
+
 export function PdfViewer({
   pdfDoc,
+  onFirstPageRendered: reportFirstPageRendered,
   scale,
   rotations,
   deletedPages,
@@ -1256,12 +1356,34 @@ export function PdfViewer({
   pageRefs,
 }: PdfViewerProps) {
   const [coverPageSize, setCoverPageSize] = useState({ width: 0, height: 0 });
+  const [firstPageRenderedDoc, setFirstPageRenderedDoc] =
+    useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const firstPageRenderTimerRef = useRef<number | null>(null);
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
   const onVisible = useCallback(
     (pageNumber: number) => onPageChangeRef.current(pageNumber),
     []
   );
+  const onFirstPageRendered = useCallback(() => {
+    reportFirstPageRendered?.(pdfDoc);
+    if (firstPageRenderTimerRef.current !== null) {
+      window.clearTimeout(firstPageRenderTimerRef.current);
+    }
+    firstPageRenderTimerRef.current = window.setTimeout(() => {
+      firstPageRenderTimerRef.current = null;
+      setFirstPageRenderedDoc(pdfDoc);
+    }, 100);
+  }, [pdfDoc, reportFirstPageRendered]);
+  useLayoutEffect(() => {
+    setFirstPageRenderedDoc(null);
+    return () => {
+      if (firstPageRenderTimerRef.current !== null) {
+        window.clearTimeout(firstPageRenderTimerRef.current);
+        firstPageRenderTimerRef.current = null;
+      }
+    };
+  }, [pdfDoc]);
   const registerRef = useCallback(
     (pageNumber: number, element: HTMLDivElement | null) => {
       if (element) pageRefs.current.set(pageNumber, element);
@@ -1342,8 +1464,10 @@ export function PdfViewer({
             }
             if (deletedPages.has(pageNum)) return null;
             const renderCanvas =
-              pageNum >= Math.max(1, currentPage - 1) &&
-              pageNum <= Math.min(pdfDoc.numPages, currentPage + 1);
+              pageNum === currentPage ||
+              (firstPageRenderedDoc === pdfDoc &&
+                pageNum >= Math.max(1, currentPage - 1) &&
+                pageNum <= Math.min(pdfDoc.numPages, currentPage + 1));
             const pageAnnotations =
               renderCanvas
                 ? annotationsByPage.get(pageNum) ?? EMPTY_ANNOTATIONS
@@ -1388,6 +1512,7 @@ export function PdfViewer({
                 onDuplicateImageAnnotation={onDuplicateImageAnnotation}
                 onChangeImageOrder={onChangeImageOrder}
                 onVisible={onVisible}
+                onRendered={pageNum === 1 ? onFirstPageRendered : undefined}
                 registerRef={registerRef}
               />
             );

@@ -4,6 +4,7 @@ import {
   degrees,
   rgb,
 } from "pdf-lib";
+import { invoke } from "@tauri-apps/api/core";
 import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -15,6 +16,7 @@ export interface StudioSourceDoc {
   name: string;
   bytes: Uint8Array;
   pdfDoc: PDFDocumentProxy;
+  password?: string;
 }
 
 export interface StudioPage {
@@ -24,6 +26,96 @@ export interface StudioPage {
   rotation: number;
   selected: boolean;
   deleted: boolean;
+}
+
+export interface PdfMetadata {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string[];
+  creator: string;
+  producer: string;
+}
+
+function metadataText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function metadataKeywordList(value: unknown): string[] {
+  const entries =
+    typeof value === "string"
+      ? value.split(",")
+      : Array.isArray(value)
+        ? value
+        : [];
+  return entries
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((keyword) => keyword.trim())
+    .filter(Boolean);
+}
+
+export async function readPdfMetadata(
+  pdfBytes: Uint8Array
+): Promise<PdfMetadata> {
+  const pdf = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const rawKeywords: unknown = pdf.getKeywords();
+  return {
+    title: metadataText(pdf.getTitle()),
+    author: metadataText(pdf.getAuthor()),
+    subject: metadataText(pdf.getSubject()),
+    keywords: metadataKeywordList(rawKeywords),
+    creator: metadataText(pdf.getCreator()),
+    producer: metadataText(pdf.getProducer()),
+  };
+}
+
+export async function updatePdfMetadata(
+  pdfBytes: Uint8Array,
+  meta: PdfMetadata
+): Promise<Uint8Array> {
+  const pdf = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  pdf.setTitle(metadataText(meta.title));
+  pdf.setAuthor(metadataText(meta.author));
+  pdf.setSubject(metadataText(meta.subject));
+  pdf.setKeywords(metadataKeywordList(meta.keywords));
+  pdf.setCreator(metadataText(meta.creator));
+  pdf.setProducer(metadataText(meta.producer));
+  return pdf.save();
+}
+
+export async function compressPdf(
+  inputBytes: Uint8Array,
+  compressionLevel: number
+): Promise<Uint8Array> {
+  const bytes = await invoke<number[]>("compress_pdf", {
+    inputBytes: Array.from(inputBytes),
+    compressionLevel,
+  });
+  return Uint8Array.from(bytes);
+}
+
+export async function protectOrUnlockPdf(
+  inputBytes: Uint8Array,
+  mode: "protect" | "unlock",
+  password: string
+): Promise<Uint8Array> {
+  const bytes = await invoke<number[]>("protect_or_unlock_pdf", {
+    inputBytes: Array.from(inputBytes),
+    mode,
+    password,
+  });
+  return Uint8Array.from(bytes);
+}
+
+export async function convertOfficeToPdf(
+  inputBytes: Uint8Array,
+  filename: string
+): Promise<Uint8Array> {
+  const bytes = await invoke<number[]>("convert_office_to_pdf", {
+    inputBytes: Array.from(inputBytes),
+    filename,
+  });
+  return Uint8Array.from(bytes);
 }
 
 async function exportStudioGroups(
@@ -36,7 +128,10 @@ async function exportStudioGroups(
   const sourceDocuments = new Map<string, PDFDocument>();
   for (const source of sources) {
     if (!sourceDocuments.has(source.id)) {
-      sourceDocuments.set(source.id, await PDFDocument.load(source.bytes));
+      const sourceBytes = source.password !== undefined
+        ? await protectOrUnlockPdf(source.bytes, "unlock", source.password)
+        : source.bytes;
+      sourceDocuments.set(source.id, await PDFDocument.load(sourceBytes));
     }
   }
 
@@ -381,12 +476,16 @@ export async function imagesToPdf(
 export async function pdfToImages(
   pdfBytes: Uint8Array,
   format: "png" | "jpeg",
-  scale: number
+  scale: number,
+  password?: string
 ): Promise<{ page: number; dataUrl: string }[]> {
   if (!Number.isFinite(scale) || scale <= 0 || scale > 5) {
     throw new Error("Image scale must be greater than zero and at most 5.");
   }
-  const loadingTask = pdfjsLib.getDocument({ data: Uint8Array.from(pdfBytes) });
+  const loadingTask = pdfjsLib.getDocument({
+    data: Uint8Array.from(pdfBytes),
+    ...(password !== undefined ? { password } : {}),
+  });
   const pdf = await loadingTask.promise;
   const images: { page: number; dataUrl: string }[] = [];
   try {

@@ -26,7 +26,10 @@ interface ToolbarMenuProps {
   dual: boolean;
   oddPagesLeft: boolean;
   nightMode: boolean;
+  theme: "light" | "dark";
+  showMinMaxButtons: boolean;
   onPrint: () => void;
+  onOpenPdf: () => Promise<void>;
   onFullscreen: () => Promise<void>;
   onSaveAs: () => Promise<void>;
   onOpenContainingFolder: () => Promise<void>;
@@ -34,6 +37,8 @@ interface ToolbarMenuProps {
   onDualChange: (value: boolean) => void;
   onOddPagesLeftChange: (value: boolean) => void;
   onNightModeChange: (value: boolean) => void;
+  onThemeChange: (theme: "light" | "dark") => void;
+  onShowMinMaxButtonsChange: (value: boolean) => void;
   onRotate: () => void;
 }
 
@@ -58,7 +63,10 @@ export function ToolbarMenu({
   dual,
   oddPagesLeft,
   nightMode,
+  theme,
+  showMinMaxButtons,
   onPrint,
+  onOpenPdf,
   onFullscreen,
   onSaveAs,
   onOpenContainingFolder,
@@ -66,6 +74,8 @@ export function ToolbarMenu({
   onDualChange,
   onOddPagesLeftChange,
   onNightModeChange,
+  onThemeChange,
+  onShowMinMaxButtonsChange,
   onRotate,
 }: ToolbarMenuProps) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -221,6 +231,18 @@ export function ToolbarMenu({
             type="button"
             className="toolbar-menu-item"
             role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              void runAction(onOpenPdf);
+            }}
+          >
+            <FolderOpen size={15} />
+            <span>Open PDF...</span>
+          </button>
+          <button
+            type="button"
+            className="toolbar-menu-item"
+            role="menuitem"
             disabled={!hasFilePath}
             onClick={() => void runAction(onOpenContainingFolder)}
           >
@@ -259,6 +281,16 @@ export function ToolbarMenu({
             <span>Rotate ↻</span>
           </button>
           {toggle("Night Mode", nightMode, onNightModeChange)}
+          {toggle(
+            "Light Theme",
+            theme === "light",
+            (enabled) => onThemeChange(enabled ? "light" : "dark")
+          )}
+          {toggle(
+            "Show min/max buttons",
+            showMinMaxButtons,
+            onShowMinMaxButtonsChange
+          )}
 
           <div className="toolbar-menu-separator" />
           <div className="toolbar-menu-section-label">PDF Studio</div>

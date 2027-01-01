@@ -255,6 +255,7 @@ export function AskPdfSidebar({
                 placeholder="API key"
                 autoComplete="off"
               />
+              <p className="rag-settings-note">Stored locally on this device.</p>
               <label htmlFor="rag-api-model">Model</label>
               <input
                 id="rag-api-model"

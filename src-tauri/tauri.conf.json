@@ -14,11 +14,13 @@
       {
         "title": "pdf-studio",
         "width": 800,
-        "height": 600
+        "height": 600,
+        "visible": false,
+        "decorations": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' http://localhost:11434 http://127.0.0.1:11434 https:"
     }
   },
   "bundle": {

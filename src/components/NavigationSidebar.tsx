@@ -1,4 +1,4 @@
-import { BookOpen, FolderOpen, Sparkles, Wrench, X } from "lucide-react";
+import { BookOpen, Wrench, X } from "lucide-react";
 
 export type AppMode = "read" | "tools";
 
@@ -7,8 +7,6 @@ interface NavigationSidebarProps {
   mode: AppMode;
   onClose: () => void;
   onModeChange: (mode: AppMode) => void;
-  onOpenPdf: () => void;
-  onAskPdf: () => void;
 }
 
 const MODES = [
@@ -21,8 +19,6 @@ export function NavigationSidebar({
   mode,
   onClose,
   onModeChange,
-  onOpenPdf,
-  onAskPdf,
 }: NavigationSidebarProps) {
   const chooseMode = (nextMode: AppMode) => {
     onModeChange(nextMode);
@@ -66,32 +62,6 @@ export function NavigationSidebar({
             </button>
           ))}
         </nav>
-        <div className="navigation-divider" />
-        <p className="navigation-section-label">QUICK ACTIONS</p>
-        <button
-          type="button"
-          className="navigation-item"
-          tabIndex={open ? 0 : -1}
-          onClick={() => {
-            onOpenPdf();
-            onClose();
-          }}
-        >
-          <FolderOpen size={17} />
-          <span>Open PDF</span>
-        </button>
-        <button
-          type="button"
-          className="navigation-item"
-          tabIndex={open ? 0 : -1}
-          onClick={() => {
-            onAskPdf();
-            onClose();
-          }}
-        >
-          <Sparkles size={17} />
-          <span>Ask PDF</span>
-        </button>
       </aside>
     </>
   );
